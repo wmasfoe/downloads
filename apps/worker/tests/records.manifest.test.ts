@@ -217,3 +217,37 @@ describe("beta channel", () => {
     );
   });
 });
+
+describe("macOS slot safety", () => {
+  it("never points the Intel slot at an ARM-only build", async () => {
+    const records = [
+      release(
+        "1.0.0",
+        [asset("Inkpoint_aarch64.dmg", "macos-arm64", "arm64")],
+        "2026-01-01T00:00:00Z",
+      ),
+    ];
+
+    const manifest = await buildVersionManifestFromRecords("inkpoint", records, "https://dl.test");
+    expect(manifest?.desktop?.assets.macos_arm64?.fileName).toBe("Inkpoint_aarch64.dmg");
+    // 没有 x64 / universal 产物时宁可留空（客户端会看不到该架构的更新），也不发错包。
+    expect(manifest?.desktop?.assets.macos_x64).toBeUndefined();
+  });
+
+  it("prefers a native arm64 build over universal for the Apple Silicon slot", async () => {
+    const records = [
+      release(
+        "1.0.0",
+        [
+          asset("Inkpoint_universal.dmg", "macos-arm64", "universal"),
+          asset("Inkpoint_aarch64.dmg", "macos-arm64", "arm64"),
+        ],
+        "2026-01-01T00:00:00Z",
+      ),
+    ];
+
+    const manifest = await buildVersionManifestFromRecords("inkpoint", records, "https://dl.test");
+    expect(manifest?.desktop?.assets.macos_arm64?.fileName).toBe("Inkpoint_aarch64.dmg");
+    expect(manifest?.desktop?.assets.macos_x64?.fileName).toBe("Inkpoint_universal.dmg");
+  });
+});

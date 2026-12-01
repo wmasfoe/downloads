@@ -195,9 +195,12 @@ export async function buildVersionManifestFromRecords(
   if (desktop) {
     const macArm = pickDesktopAsset(
       desktop,
-      (platform, arch) => platform === "macos-arm64" && (arch === "arm64" || arch === "universal"),
+      (platform, arch) => platform === "macos-arm64" && arch !== "universal",
     );
-    const macUniversal = pickDesktopAsset(desktop, (platform) => platform === "macos-arm64");
+    const macUniversal = pickDesktopAsset(
+      desktop,
+      (platform, arch) => platform === "macos-arm64" && arch === "universal",
+    );
     const macX64 = pickDesktopAsset(desktop, (platform) => platform === "macos-x64");
     const winX64 = pickDesktopAsset(desktop, (platform) => platform === "windows-x64");
     const winArm = pickDesktopAsset(desktop, (platform) => platform === "windows-arm64");
@@ -218,19 +221,17 @@ export async function buildVersionManifestFromRecords(
       (platform, arch) => platform === "linux-deb" && arch === "arm64",
     );
 
-    // 只有 universal 版本时，两个 macOS 槽位都指向它，Intel 用户才不会 404。
+    // Universal 包两个槽位都能用；但只有 ARM 包时绝不能填 x64 槽位——
+    // 那会让 Intel 用户下到一个跑不起来的 dmg，比 404 更糟。
     const macArmAsset = macArm ?? macUniversal;
+    const macX64Asset = macX64 ?? macUniversal;
 
     manifest.desktop = {
       version: desktop.version,
       releaseNotesUrl: desktop.releaseNotesUrl,
       assets: {
         macos_arm64: macArmAsset ? toPlatformAsset(desktop, macArmAsset, baseUrl) : undefined,
-        macos_x64: macX64
-          ? toPlatformAsset(desktop, macX64, baseUrl)
-          : macUniversal
-            ? toPlatformAsset(desktop, macUniversal, baseUrl)
-            : undefined,
+        macos_x64: macX64Asset ? toPlatformAsset(desktop, macX64Asset, baseUrl) : undefined,
         windows_x64: winX64 ? toPlatformAsset(desktop, winX64, baseUrl) : undefined,
         windows_arm64: winArm ? toPlatformAsset(desktop, winArm, baseUrl) : undefined,
         linux_appimage: linuxX64 ? toPlatformAsset(desktop, linuxX64, baseUrl) : undefined,
