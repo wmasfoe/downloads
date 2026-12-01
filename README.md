@@ -214,6 +214,21 @@ credentials before it can sign uploads.
 7. Existing versions keep working through the legacy chain, so there is no data migration step —
    the record store simply starts filling from the first publish.
 
+## Releasing the action
+
+Consumers pin `uses: wmasfoe/downloads@v1`, which resolves a **moving major tag** — not `main`.
+That way a refactor of this repository never breaks somebody's release pipeline mid-run.
+
+For a backwards-compatible change, move the tag after merging:
+
+```bash
+git tag -fa v1 -m "v1: <what changed>"
+git push origin v1 --force
+```
+
+Breaking changes to the action inputs get a new major (`v2`); keep `v1` available so existing
+workflows keep working.
+
 ## Publishing the npm packages
 
 The action path does not need npm: it runs the committed bundle. To publish the packages for
