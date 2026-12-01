@@ -146,7 +146,7 @@ interface NormalizedAsset extends PublishAssetRequest {
   isPrimary: boolean;
 }
 
-function normalizeAssets(assets: unknown, category: ReleaseCategory): NormalizedAsset[] {
+function normalizeAssets(assets: unknown): NormalizedAsset[] {
   if (!Array.isArray(assets) || assets.length === 0) {
     throw new RecordError("assets must be a non-empty array", {
       status: 400,
@@ -181,8 +181,7 @@ function normalizeAssets(assets: unknown, category: ReleaseCategory): Normalized
       contentType: asset.contentType ?? getMimeType(fileName),
       sha256: asset.sha256,
       isPrimary: isPrimaryDownloadAsset(fileName),
-      category,
-    } as NormalizedAsset;
+    };
   });
 }
 
@@ -222,7 +221,7 @@ async function handleCreateRelease(context: RouterContext, app: string): Promise
   const version = validateVersion(body.version);
   const category = resolveCategory(body.category, "desktop");
   const channel = resolveChannel(body.channel);
-  const assets = normalizeAssets(body.assets, category);
+  const assets = normalizeAssets(body.assets);
 
   const draft = await upsertDraft(db, {
     app,
