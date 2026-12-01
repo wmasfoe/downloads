@@ -1,0 +1,33 @@
+name = "inkpoint-distribution"
+main = "src/index.ts"
+compatibility_date = "2024-09-01"
+
+# 保留原有 Worker 名称：部署是原地更新，`download.jiaqi.im` 的路由与证书不需要重建。
+# 部署前需要配置的 secret：
+#   wrangler secret put ADMIN_TOKEN          # 引导用：注册应用、签发发布令牌
+#   wrangler secret put HMAC_SALT            # 下载统计的 IP 去重盐
+#   wrangler secret put R2_ACCOUNT_ID        # 预签名直传用
+#   wrangler secret put R2_ACCESS_KEY_ID
+#   wrangler secret put R2_SECRET_ACCESS_KEY
+#   wrangler secret put GITHUB_TOKEN         # 可选：存量版本回源降级
+
+[vars]
+GITHUB_REPO = "wmasfoe/md-editor"
+DEFAULT_APP = "inkpoint"
+PUBLIC_DOMAIN = "download.jiaqi.im"
+# 必须与下面的 bucket_name 一致：预签名 URL 由 S3 兼容 API 生成，Worker binding 里拿不到桶名。
+R2_BUCKET_NAME = "inkpoint-releases"
+# 预签名有效期（秒）。默认 1 小时；CI 上传超时后可以重新登记换取新地址。
+R2_PRESIGN_EXPIRES = "3600"
+
+[[r2_buckets]]
+binding = "RELEASE_BUCKET"
+bucket_name = "inkpoint-releases"
+preview_bucket_name = "inkpoint-releases-preview"
+
+# D1 同时存放下载统计与应用注册/发布记录：发布记录写入后立刻要能被统计侧的应用白名单读到，
+# 同库可以省掉跨库一致性问题（也少一份配额与备份）。
+[[d1_databases]]
+binding = "DOWNLOAD_ANALYTICS"
+database_name = "inkpoint-download-analytics"
+database_id = "e8886ad5-358d-49dc-9c6d-2c092dc321d8"

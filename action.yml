@@ -1,0 +1,128 @@
+name: Publish to Download Center
+description: Register a release, upload artifacts through presigned R2 URLs, and make it live.
+author: wmasfoe
+
+branding:
+  icon: download
+  color: blue
+
+inputs:
+  app:
+    description: Application id registered in the download center, e.g. inkpoint.
+    required: true
+  version:
+    description: Version being published, e.g. 0.21.2 (must be semver).
+    required: true
+  files:
+    description: |
+      Files to publish, one per line. Shell globs are expanded, e.g.
+        dist-desktop/*.dmg
+        dist-desktop/*.exe
+    required: true
+  token:
+    description: Publish token (dct_...). Store it as a repository secret.
+    required: true
+  url:
+    description: Download center base URL.
+    required: false
+    default: https://download.jiaqi.im
+  category:
+    description: Force a category (desktop, android, ios). Omit to infer per file.
+    required: false
+    default: ""
+  channel:
+    description: Release channel, stable or beta. Beta releases are excluded from `latest`.
+    required: false
+    default: stable
+  notes:
+    description: Release notes (markdown).
+    required: false
+    default: ""
+  notes-file:
+    description: Read release notes from a file instead of the `notes` input.
+    required: false
+    default: ""
+  release-notes-url:
+    description: Public changelog URL, usually the GitHub Release page.
+    required: false
+    default: ""
+  tag:
+    description: Upstream tag name, recorded for traceability.
+    required: false
+    default: ""
+  concurrency:
+    description: Number of parallel uploads.
+    required: false
+    default: "3"
+
+outputs:
+  release-id:
+    description: Release record id created by the download center.
+    value: ${{ steps.publish.outputs.releaseId }}
+  version:
+    description: Published version (echoed from the input, useful in job summaries).
+    value: ${{ steps.publish.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - id: publish
+      shell: bash
+      env:
+        DOWNLOAD_CENTER_URL: ${{ inputs.url }}
+        DOWNLOAD_CENTER_TOKEN: ${{ inputs.token }}
+        INPUT_APP: ${{ inputs.app }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_CATEGORY: ${{ inputs.category }}
+        INPUT_CHANNEL: ${{ inputs.channel }}
+        INPUT_NOTES: ${{ inputs.notes }}
+        INPUT_NOTES_FILE: ${{ inputs.notes-file }}
+        INPUT_RELEASE_NOTES_URL: ${{ inputs.release-notes-url }}
+        INPUT_TAG: ${{ inputs.tag }}
+        INPUT_CONCURRENCY: ${{ inputs.concurrency }}
+      run: |
+        set -euo pipefail
+
+        args=(--app "$INPUT_APP" --version "$INPUT_VERSION" --concurrency "$INPUT_CONCURRENCY")
+        file_count=0
+
+        # `files` 支持「一行一个」，每行既可以是字面路径，也可以是 glob。
+        # 逐行展开而不是整段 unquoted 拆分：路径里出现空格时不会被切碎。
+        while IFS= read -r line; do
+          line="${line%$'\r'}"
+          [ -z "$line" ] && continue
+          if [ -e "$line" ]; then
+            args+=(--file "$line")
+            file_count=$((file_count + 1))
+            continue
+          fi
+          matches=()
+          shopt -s nullglob
+          # shellcheck disable=SC2206 # 这里就是要 glob 展开
+          matches=( $line )
+          shopt -u nullglob
+          if [ ${#matches[@]} -eq 0 ]; then
+            echo "::error::no files matched '$line'"
+            exit 1
+          fi
+          for match in "${matches[@]}"; do
+            args+=(--file "$match")
+            file_count=$((file_count + 1))
+          done
+        done <<< "$INPUT_FILES"
+
+        if [ "$file_count" -eq 0 ]; then
+          echo "::error::no files to publish (check the 'files' input)"
+          exit 1
+        fi
+
+        # 注意：不能用 `[ -n x ] && args+=...`，set -e 下假值会让整个脚本以 1 退出。
+        if [ -n "$INPUT_CATEGORY" ]; then args+=(--category "$INPUT_CATEGORY"); fi
+        if [ -n "$INPUT_CHANNEL" ]; then args+=(--channel "$INPUT_CHANNEL"); fi
+        if [ -n "$INPUT_NOTES" ]; then args+=(--notes "$INPUT_NOTES"); fi
+        if [ -n "$INPUT_NOTES_FILE" ]; then args+=(--notes-file "$INPUT_NOTES_FILE"); fi
+        if [ -n "$INPUT_RELEASE_NOTES_URL" ]; then args+=(--release-notes-url "$INPUT_RELEASE_NOTES_URL"); fi
+        if [ -n "$INPUT_TAG" ]; then args+=(--tag "$INPUT_TAG"); fi
+
+        node "${{ github.action_path }}/action/publish.mjs" "${args[@]}"

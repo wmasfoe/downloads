@@ -1,0 +1,27 @@
+{
+  "name": "@inkpoint/downloads-worker",
+  "version": "0.1.0",
+  "license": "GPL-3.0-or-later",
+  "private": true,
+  "description": "Cloudflare Worker edge gateway for the multi-app download center",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate": "wrangler d1 migrations apply inkpoint-download-analytics --remote",
+    "db:migrate:local": "wrangler d1 migrations apply inkpoint-download-analytics --local",
+    "build": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@inkpoint/downloads-contract": "workspace:*",
+    "aws4fetch": "catalog:"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "wrangler": "^4.169.1"
+  }
+}

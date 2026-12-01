@@ -1,0 +1,19 @@
+packages:
+  - "apps/*"
+  - "packages/*"
+
+allowBuilds:
+  esbuild: true
+  workerd: true
+
+# 单一版本事实来源：所有子包通过 `catalog:` 引用，避免 SDK 与 Worker 的
+# vitest/typescript 版本漂移（两套类型定义会让契约在测试与构建间不一致）。
+catalog:
+  "@cloudflare/workers-types": ^4.20250214.0
+  "@types/node": ^24.19.4
+  aws4fetch: ^1.0.20
+  typescript: ^5.7.2
+  vitest: ^2.1.8
+
+confirmModulesPurge: false
+verifyDepsBeforeRun: false

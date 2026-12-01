@@ -1,0 +1,479 @@
+/**
+ * @file publish.ts
+ * @description 发布/管理 API：登记发布、提交上线、撤回，以及应用与令牌的管理。
+ *
+ * 这些端点**不入边缘缓存、不加 CORS**：它们是凭证保护的写接口，由 CI 或运维终端调用。
+ * 读写分离是刻意的——公共读路径走 `/:app/...` 与 `/api/:app/...`，写路径统一在
+ * `/api/publish/*` 与 `/api/admin/*` 下，避免和「应用名恰好叫 publish」的读路径混淆。
+ */
+
+import {
+  buildObjectKey,
+  classifyAssetFile,
+  getMimeType,
+  isPrimaryDownloadAsset,
+  type AssetArch,
+  type CreateReleaseRequest,
+  type CreateReleaseResponse,
+  type PublishAssetRequest,
+  type PublishUpload,
+  type ReleaseCategory,
+  type ReleaseChannel,
+  type ReleasePlatform,
+} from "@inkpoint/downloads-contract";
+import type { RouterContext } from "../context.ts";
+import { RecordError } from "../../records/db.ts";
+import { getDb, getApp, listApps, registerApp } from "../../records/apps.ts";
+import { isPresignConfigured, presignPut } from "../../records/presign.ts";
+import { completeRelease, getRelease, upsertDraft, yankRelease } from "../../records/releases.ts";
+import {
+  authenticateAdmin,
+  authenticatePublish,
+  listTokens,
+  mintToken,
+  revokeToken,
+} from "../../records/tokens.ts";
+import { defaultPurgeUrls, purgeEdgeCache } from "../purge.ts";
+
+const CATEGORIES = new Set<ReleaseCategory>(["desktop", "android", "ios"]);
+const CHANNELS = new Set<ReleaseChannel>(["stable", "beta"]);
+const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body, null, 2), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      // 凭证保护的写接口，任何中间层都不许缓存。
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+function errorResponse(error: unknown): Response {
+  if (error instanceof RecordError) {
+    return json({ error: error.message, code: error.code }, error.status);
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  return json({ error: "publish request failed", message, code: "invalid_request" }, 500);
+}
+
+async function readJsonBody<T>(request: Request): Promise<T> {
+  const text = await request.text();
+  if (text.length > 1024 * 1024) {
+    throw new RecordError("request body too large (max 1MB of metadata)", {
+      status: 413,
+      code: "invalid_request",
+    });
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new RecordError("request body must be valid JSON", {
+      status: 400,
+      code: "invalid_request",
+    });
+  }
+}
+
+/**
+ * 文件名会进入对象键与 URL，必须挡掉路径穿越与控制字符：
+ * 一个 `../other-app/x` 就能把发布写到别的应用目录下。
+ */
+function validateFileName(fileName: unknown): string {
+  if (typeof fileName !== "string" || fileName.trim() === "") {
+    throw new RecordError("asset.fileName is required", { status: 400, code: "invalid_request" });
+  }
+  if (fileName.length > 200) {
+    throw new RecordError(`asset.fileName is too long: ${fileName.slice(0, 40)}…`, {
+      status: 400,
+      code: "invalid_request",
+    });
+  }
+  if (fileName.includes("/") || fileName.includes("\\") || fileName.includes("..")) {
+    throw new RecordError(`asset.fileName must be a plain file name: ${fileName}`, {
+      status: 400,
+      code: "invalid_request",
+    });
+  }
+  // eslint-disable-next-line no-control-regex -- 明确要拒绝控制字符
+  if (/[\u0000-\u001f\u007f]/.test(fileName)) {
+    throw new RecordError("asset.fileName contains control characters", {
+      status: 400,
+      code: "invalid_request",
+    });
+  }
+  return fileName;
+}
+
+function validateVersion(version: unknown): string {
+  if (typeof version !== "string" || !VERSION_PATTERN.test(version)) {
+    throw new RecordError("version must look like 1.2.3 (semver)", {
+      status: 400,
+      code: "invalid_request",
+    });
+  }
+  return version;
+}
+
+function resolveCategory(raw: unknown, fallback: ReleaseCategory): ReleaseCategory {
+  if (raw === undefined) return fallback;
+  if (typeof raw !== "string" || !CATEGORIES.has(raw as ReleaseCategory)) {
+    throw new RecordError("category must be one of desktop, android, ios", {
+      status: 400,
+      code: "invalid_request",
+    });
+  }
+  return raw as ReleaseCategory;
+}
+
+function resolveChannel(raw: unknown): ReleaseChannel {
+  if (raw === undefined) return "stable";
+  if (typeof raw !== "string" || !CHANNELS.has(raw as ReleaseChannel)) {
+    throw new RecordError("channel must be one of stable, beta", {
+      status: 400,
+      code: "invalid_request",
+    });
+  }
+  return raw as ReleaseChannel;
+}
+
+interface NormalizedAsset extends PublishAssetRequest {
+  fileName: string;
+  platform: ReleasePlatform;
+  arch: AssetArch;
+  contentType: string;
+  isPrimary: boolean;
+}
+
+function normalizeAssets(assets: unknown, category: ReleaseCategory): NormalizedAsset[] {
+  if (!Array.isArray(assets) || assets.length === 0) {
+    throw new RecordError("assets must be a non-empty array", {
+      status: 400,
+      code: "invalid_request",
+    });
+  }
+
+  const seen = new Set<string>();
+  return assets.map((raw) => {
+    if (typeof raw !== "object" || raw === null) {
+      throw new RecordError("each asset must be an object", {
+        status: 400,
+        code: "invalid_request",
+      });
+    }
+    const asset = raw as PublishAssetRequest;
+    const fileName = validateFileName(asset.fileName);
+    if (seen.has(fileName)) {
+      throw new RecordError(`duplicate asset.fileName: ${fileName}`, {
+        status: 400,
+        code: "invalid_request",
+      });
+    }
+    seen.add(fileName);
+
+    const inferred = classifyAssetFile(fileName);
+    return {
+      fileName,
+      // 分类与发布声明不一致时以声明为准，但默认相信文件名推断。
+      platform: asset.platform ?? inferred.platform,
+      arch: asset.arch ?? inferred.arch,
+      contentType: asset.contentType ?? getMimeType(fileName),
+      sha256: asset.sha256,
+      isPrimary: isPrimaryDownloadAsset(fileName),
+      category,
+    } as NormalizedAsset;
+  });
+}
+
+/** 应用必须已注册；未注册返回 404，避免任意路径都能创建发布记录。 */
+async function requireRegisteredApp(db: D1Database, app: string): Promise<void> {
+  const record = await getApp(db, app);
+  if (!record) {
+    throw new RecordError(`app "${app}" is not registered (create it with POST /api/admin/apps)`, {
+      status: 404,
+      code: "not_found",
+    });
+  }
+}
+
+async function handleCreateRelease(context: RouterContext, app: string): Promise<Response> {
+  const db = getDb(context.env);
+  if (!db)
+    throw new RecordError("D1 binding DOWNLOAD_ANALYTICS is missing", {
+      status: 503,
+      code: "invalid_request",
+    });
+
+  // 先判应用是否存在：未注册的应用返回 404，避免让人以为是凭证问题。
+  await requireRegisteredApp(db, app);
+
+  const auth = await authenticatePublish(db, context.request, app, context.ctx);
+  if (!auth.ok) return json({ error: auth.message, code: auth.code }, auth.status);
+
+  if (!isPresignConfigured(context.env)) {
+    throw new RecordError(
+      "presigned upload is not configured: set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY and R2_BUCKET_NAME",
+      { status: 503, code: "invalid_request" },
+    );
+  }
+
+  const body = await readJsonBody<CreateReleaseRequest>(context.request);
+  const version = validateVersion(body.version);
+  const category = resolveCategory(body.category, "desktop");
+  const channel = resolveChannel(body.channel);
+  const assets = normalizeAssets(body.assets, category);
+
+  const draft = await upsertDraft(db, {
+    app,
+    version,
+    category,
+    channel,
+    notes: body.notes,
+    releaseNotesUrl: body.releaseNotesUrl,
+    tagName: body.tagName,
+    assets: assets.map((asset) => ({
+      fileName: asset.fileName,
+      objectKey: buildObjectKey(app, category, version, asset.fileName),
+      platform: asset.platform,
+      arch: asset.arch,
+      contentType: asset.contentType,
+      isPrimary: asset.isPrimary,
+      sha256: asset.sha256,
+    })),
+  });
+
+  // 按与 upsert 相同的顺序生成签名地址（SDK 用 fileName 匹配，顺序无关）。
+  const uploads: PublishUpload[] = [];
+  for (const asset of draft.release.assets) {
+    const signed = await presignPut(context.env, asset.objectKey, {
+      contentType: asset.contentType,
+    });
+    uploads.push({
+      fileName: asset.fileName,
+      objectKey: asset.objectKey,
+      method: "PUT",
+      url: signed.url,
+      headers: signed.headers,
+      expiresInSeconds: signed.expiresInSeconds,
+    });
+  }
+
+  const response: CreateReleaseResponse = { release: draft.release, uploads };
+  return json(response, draft.created ? 201 : 200);
+}
+
+async function handleCompleteRelease(
+  context: RouterContext,
+  app: string,
+  releaseId: string,
+): Promise<Response> {
+  const db = getDb(context.env);
+  if (!db)
+    throw new RecordError("D1 binding DOWNLOAD_ANALYTICS is missing", {
+      status: 503,
+      code: "invalid_request",
+    });
+  const bucket = context.env.RELEASE_BUCKET;
+  if (!bucket)
+    throw new RecordError("R2 binding RELEASE_BUCKET is missing", {
+      status: 503,
+      code: "invalid_request",
+    });
+
+  const auth = await authenticatePublish(db, context.request, app, context.ctx);
+  if (!auth.ok) return json({ error: auth.message, code: auth.code }, auth.status);
+
+  const release = await completeRelease(db, bucket, app, releaseId);
+
+  // 提交后立刻清边缘缓存，新版本对第一个访问者就可见，不必等 TTL。
+  const purged = await purgeEdgeCache(context.cache, defaultPurgeUrls(context.url.origin, app));
+
+  return json({
+    release,
+    manifest: { version: release.version, assets: release.assets.length },
+    purgedCount: purged.length,
+  });
+}
+
+async function handleYankRelease(
+  context: RouterContext,
+  app: string,
+  releaseId: string,
+): Promise<Response> {
+  const db = getDb(context.env);
+  if (!db)
+    throw new RecordError("D1 binding DOWNLOAD_ANALYTICS is missing", {
+      status: 503,
+      code: "invalid_request",
+    });
+
+  const auth = await authenticatePublish(db, context.request, app, context.ctx);
+  if (!auth.ok) return json({ error: auth.message, code: auth.code }, auth.status);
+
+  const release = await yankRelease(db, app, releaseId);
+  await purgeEdgeCache(context.cache, defaultPurgeUrls(context.url.origin, app));
+  return json({ release });
+}
+
+/** 管理端：注册应用 / 签发令牌 / 吊销令牌。 */
+async function handleAdmin(context: RouterContext, segments: string[]): Promise<Response> {
+  if (!authenticateAdmin(context.env, context.request)) {
+    return json({ error: "admin token required", code: "unauthorized" }, 401);
+  }
+
+  const db = getDb(context.env);
+  if (!db)
+    throw new RecordError("D1 binding DOWNLOAD_ANALYTICS is missing", {
+      status: 503,
+      code: "invalid_request",
+    });
+
+  // /api/admin/apps
+  if (segments.length === 3) {
+    if (context.request.method === "GET") {
+      return json({ apps: await listApps(db) });
+    }
+    if (context.request.method === "POST") {
+      const body = await readJsonBody<{
+        id?: string;
+        displayName?: string;
+        homepageUrl?: string;
+        repository?: string;
+      }>(context.request);
+      if (!body.id) {
+        throw new RecordError("id is required", { status: 400, code: "invalid_request" });
+      }
+      const app = await registerApp(db, {
+        id: body.id,
+        displayName: body.displayName,
+        homepageUrl: body.homepageUrl,
+        repository: body.repository,
+      });
+      return json({ app }, 201);
+    }
+    return json({ error: "method not allowed", code: "invalid_request" }, 405);
+  }
+
+  // /api/admin/apps/:app/tokens
+  const app = segments[3];
+  if (segments[4] !== "tokens") {
+    return json({ error: "unknown admin route", code: "not_found" }, 404);
+  }
+  await requireRegisteredApp(db, app);
+
+  if (segments.length === 5) {
+    if (context.request.method === "GET") {
+      return json({ tokens: await listTokens(db, app) });
+    }
+    if (context.request.method === "POST") {
+      const body = await readJsonBody<{ name?: string; scopes?: string }>(context.request);
+      const minted = await mintToken(db, app, { name: body.name, scopes: body.scopes });
+      // 明文令牌只在这里出现一次，调用方必须立刻存进 CI secret。
+      return json({ token: minted.token, record: minted.record }, 201);
+    }
+    return json({ error: "method not allowed", code: "invalid_request" }, 405);
+  }
+
+  // /api/admin/apps/:app/tokens/:id
+  const tokenId = segments[5];
+  if (context.request.method === "DELETE") {
+    const revoked = await revokeToken(db, app, tokenId);
+    return revoked
+      ? json({ revoked: true })
+      : json({ error: "token not found", code: "not_found" }, 404);
+  }
+  return json({ error: "method not allowed", code: "invalid_request" }, 405);
+}
+
+/**
+ * 路由入口。返回 `undefined` 表示不是发布/管理请求，交给后续路由族处理。
+ *
+ * 必须排在其它路由族之前：`/api/publish/...` 里的 `publish` 会被 `/api/:app/...`
+ * 当作应用名匹配，`/api/admin/...` 同理。
+ */
+export async function handlePublishRoutes(context: RouterContext): Promise<Response | undefined> {
+  const { path, request } = context;
+
+  if (path.startsWith("/api/admin/")) {
+    try {
+      return await handleAdmin(context, path.split("/").filter(Boolean));
+    } catch (error) {
+      return errorResponse(error);
+    }
+  }
+
+  const match = /^\/api\/publish\/([^/]+)\/(.+)$/.exec(path);
+  if (!match) return undefined;
+
+  const [, app, rest] = match;
+  const parts = rest.split("/").filter(Boolean);
+
+  try {
+    // POST /api/publish/:app/releases
+    if (parts.length === 1 && parts[0] === "releases") {
+      if (request.method !== "POST") {
+        return json({ error: "method not allowed", code: "invalid_request" }, 405);
+      }
+      return await handleCreateRelease(context, app);
+    }
+
+    // POST /api/publish/:app/purge
+    if (parts.length === 1 && parts[0] === "purge") {
+      if (request.method !== "POST") {
+        return json({ error: "method not allowed", code: "invalid_request" }, 405);
+      }
+      const db = getDb(context.env);
+      if (!db)
+        throw new RecordError("D1 binding DOWNLOAD_ANALYTICS is missing", {
+          status: 503,
+          code: "invalid_request",
+        });
+      const auth = await authenticatePublish(db, request, app, context.ctx);
+      if (!auth.ok) return json({ error: auth.message, code: auth.code }, auth.status);
+      const purged = await purgeEdgeCache(context.cache, defaultPurgeUrls(context.url.origin, app));
+      return json({ purged });
+    }
+
+    // /api/publish/:app/releases/:id[/complete]
+    if (parts[0] === "releases" && parts.length >= 2) {
+      const releaseId = parts[1];
+      const isComplete = parts[2] === "complete";
+      if (parts.length > 3 || (parts.length === 3 && !isComplete)) {
+        return json({ error: "unknown publish route", code: "not_found" }, 404);
+      }
+
+      if (isComplete) {
+        if (request.method !== "POST") {
+          return json({ error: "method not allowed", code: "invalid_request" }, 405);
+        }
+        return await handleCompleteRelease(context, app, releaseId);
+      }
+
+      if (request.method === "DELETE") {
+        return await handleYankRelease(context, app, releaseId);
+      }
+
+      if (request.method === "GET") {
+        const db = getDb(context.env);
+        if (!db)
+          throw new RecordError("D1 binding DOWNLOAD_ANALYTICS is missing", {
+            status: 503,
+            code: "invalid_request",
+          });
+        const auth = await authenticatePublish(db, request, app, context.ctx);
+        if (!auth.ok) return json({ error: auth.message, code: auth.code }, auth.status);
+        const release = await getRelease(db, app, releaseId);
+        return release
+          ? json({ release })
+          : json({ error: "release not found", code: "not_found" }, 404);
+      }
+
+      return json({ error: "method not allowed", code: "invalid_request" }, 405);
+    }
+
+    return json({ error: "unknown publish route", code: "not_found" }, 404);
+  } catch (error) {
+    return errorResponse(error);
+  }
+}

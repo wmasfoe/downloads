@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # 先 build：Worker 与 CLI 的类型来自 workspace 里的契约包，它必须先产出 dist。
+      - run: pnpm build
+
+      - run: pnpm typecheck
+
+      - run: pnpm test
+
+      - run: pnpm lint
+
+      # action 执行的是提交进仓库的单文件产物，必须保证它与源码同步。
+      - name: Action bundle is up to date
+        run: |
+          pnpm build:action
+          git diff --exit-code -- action/publish.mjs

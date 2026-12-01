@@ -1,0 +1,31 @@
+{
+  "name": "downloads",
+  "version": "0.0.0",
+  "license": "GPL-3.0-or-later",
+  "private": true,
+  "description": "Multi-app download center: Cloudflare Worker edge gateway, publish API and GitHub Action SDK.",
+  "type": "module",
+  "packageManager": "pnpm@11.6.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "pnpm build:packages && pnpm -r --sort build && pnpm build:action",
+    "build:packages": "pnpm --filter \"./packages/**\" --sort build",
+    "build:action": "node scripts/build-action.mjs",
+    "typecheck": "pnpm build:packages && pnpm -r --sort typecheck",
+    "test": "pnpm build:packages && pnpm -r --sort test",
+    "lint": "oxlint --deny-warnings . && prettier --check .",
+    "lint:fix": "oxlint --fix . && prettier --write .",
+    "dev:worker": "pnpm --filter @inkpoint/downloads-worker dev",
+    "deploy:worker": "pnpm --filter @inkpoint/downloads-worker deploy",
+    "db:migrate": "pnpm --filter @inkpoint/downloads-worker db:migrate"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "oxlint": "^1.73.0",
+    "prettier": "^3.9.4",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

@@ -1,0 +1,8 @@
+node_modules/
+dist/
+build/
+coverage/
+.wrangler/
+pnpm-lock.yaml
+*.min.js
+action/publish.mjs
