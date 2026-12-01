@@ -186,6 +186,34 @@ sign presigned URLs.
 CI runs `pnpm build`, `typecheck`, `test` and `lint`, and fails if `action/publish.mjs` is out of
 date with the SDK sources.
 
+## First-time cutover runbook
+
+Order matters: the action needs a Worker that knows `/api/publish/*`, and the Worker needs
+credentials before it can sign uploads.
+
+1. **Create the R2 S3 credentials.** In the Cloudflare dashboard, R2 → _Manage R2 API Tokens_ →
+   create a token with _Object Read & Write_ on the bucket. You get an Access Key ID, a Secret
+   Access Key and the account id — those three are what the Worker signs presigned URLs with.
+2. **Set the Worker secrets.**
+   ```bash
+   cd apps/worker
+   npx wrangler secret put ADMIN_TOKEN
+   npx wrangler secret put R2_ACCOUNT_ID
+   npx wrangler secret put R2_ACCESS_KEY_ID
+   npx wrangler secret put R2_SECRET_ACCESS_KEY
+   npx wrangler secret put HMAC_SALT          # if not set already
+   ```
+3. **Deploy.** `pnpm db:migrate && pnpm deploy:worker` (or let the `Deploy worker` workflow do it
+   once `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` exist as repository secrets).
+   Until this happens the old Worker keeps serving reads and the publish API is simply absent —
+   nothing breaks, new releases just cannot be published.
+4. **Register the app and mint a token** (see _Onboarding a new app_ above).
+5. **Store the token as `DOWNLOAD_CENTER_TOKEN`** in the app repository's Actions secrets.
+6. **Publish one small release** and confirm it appears at `/api/<app>/releases`. This is the only
+   step that exercises a real presigned `PUT` against R2; the test suite stops at the signature.
+7. Existing versions keep working through the legacy chain, so there is no data migration step —
+   the record store simply starts filling from the first publish.
+
 ## Publishing the npm packages
 
 The action path does not need npm: it runs the committed bundle. To publish the packages for
