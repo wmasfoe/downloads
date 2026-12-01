@@ -28,6 +28,9 @@ import { sha256File, uploadFile } from "./upload.ts";
 
 export { DownloadCenterError } from "./http.ts";
 export { sha256File } from "./upload.ts";
+
+// 契约类型从 SDK 再导出一次是刻意的：调用方只想 `npm i @inkpoint/downloads-client`，
+// 不该被迫再引一个包才能给 `publish()` 的返回值标注类型。实现仍然只有契约包一份。
 export type {
   AppVersionManifest,
   CompleteReleaseResponse,

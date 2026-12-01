@@ -9,13 +9,11 @@
 
 import type {
   AssetArch,
-  ReleaseAssetRecord,
   ReleaseCategory,
   ReleaseChannel,
   ReleasePlatform,
   ReleaseRecord,
 } from "@inkpoint/downloads-contract";
-import type { Env } from "../types.ts";
 import { compareSemver } from "../releases/semver.ts";
 import type { AssetRow, ReleaseRow } from "./db.ts";
 import { RecordError, newId, toReleaseRecord } from "./db.ts";
@@ -368,26 +366,4 @@ export async function listPublishedReleases(db: D1Database, app: string): Promis
     rows.map((row) => row.id),
   );
   return rows.map((row) => toReleaseRecord(row, assets.get(row.id) ?? []));
-}
-
-/** 供下载页/路由使用的便捷视图：只看面向用户的安装包。 */
-export function primaryAssets(release: ReleaseRecord): ReleaseAssetRecord[] {
-  return release.assets.filter((asset) => asset.primary && asset.platform !== "updater");
-}
-
-/** 供路由层复用：从环境里取 D1 与 R2，缺失时给出明确错误。 */
-export function requireStore(env: Env): { db: D1Database; bucket: R2Bucket } {
-  if (!env.DOWNLOAD_ANALYTICS) {
-    throw new RecordError("D1 binding DOWNLOAD_ANALYTICS is missing", {
-      status: 503,
-      code: "invalid_request",
-    });
-  }
-  if (!env.RELEASE_BUCKET) {
-    throw new RecordError("R2 binding RELEASE_BUCKET is missing", {
-      status: 503,
-      code: "invalid_request",
-    });
-  }
-  return { db: env.DOWNLOAD_ANALYTICS, bucket: env.RELEASE_BUCKET };
 }

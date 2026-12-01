@@ -21,17 +21,6 @@ export function getDb(env: Env): D1Database | undefined {
   return env.DOWNLOAD_ANALYTICS;
 }
 
-export function dbOrThrow(env: Env): D1Database {
-  const db = getDb(env);
-  if (!db) {
-    throw new RecordError("download center record store is not configured (D1 binding missing)", {
-      status: 503,
-      code: "invalid_request",
-    });
-  }
-  return db;
-}
-
 function toAppRecord(row: AppRow): AppRecord {
   return {
     id: row.id,
