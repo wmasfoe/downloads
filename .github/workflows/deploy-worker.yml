@@ -1,17 +1,6 @@
 name: Deploy worker
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "apps/worker/**"
-      - "packages/contract/**"
-      - "package.json"
-      - "pnpm-lock.yaml"
-      - "pnpm-workspace.yaml"
-      - "tsconfig.base.json"
-      - ".node-version"
-      - ".github/workflows/deploy-worker.yml"
   workflow_dispatch:
 
 concurrency:
@@ -20,7 +9,7 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production
     env:
