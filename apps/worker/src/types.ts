@@ -14,6 +14,8 @@ export interface Env {
   GITHUB_TOKEN?: string;
   DEFAULT_APP?: string;
   PUBLIC_DOMAIN?: string;
+  /** R2 中供 downloads.jiaqi.im 使用的独立签名清单对的修订 ID。 */
+  AI_RUNTIME_NEW_DOMAIN_MANIFEST_REVISION?: string;
   PURGE_TOKEN?: string;
   /** HMAC salt for privacy-safe IP deduplication */
   HMAC_SALT?: string;

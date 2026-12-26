@@ -12,6 +12,7 @@ import type { Env } from "./types.ts";
 import { createRouterContext } from "./router/context.ts";
 import { handleCatalogRoutes } from "./router/routes/catalog.ts";
 import { handleLatestArtifactsRoutes } from "./router/routes/latest-artifacts.ts";
+import { handleLocalAiRuntimeRoutes } from "./router/routes/local-ai-runtime.ts";
 import { handleManifestApiRoutes } from "./router/routes/manifest-api.ts";
 import { handlePublishRoutes } from "./router/routes/publish.ts";
 import { handleSystemRoutes } from "./router/routes/system.ts";
@@ -26,6 +27,10 @@ export async function handleRequest(
 ): Promise<Response> {
   const pluginResponse = await handlePluginGitHub(request, env);
   if (pluginResponse) return pluginResponse;
+
+  // 运行时先于通用缓存和目录路由，避免命中常规下载缓存或回源规则。
+  const localAiRuntimeResponse = await handleLocalAiRuntimeRoutes(request, env, ctx);
+  if (localAiRuntimeResponse) return localAiRuntimeResponse;
 
   const { context, cachedResponse } = await createRouterContext(request, env, ctx);
   if (cachedResponse) {
