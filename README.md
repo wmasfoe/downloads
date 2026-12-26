@@ -269,56 +269,31 @@ coordinate. New apps start with empty manifests and use their own D1 records for
 
 ## Deploying the Worker
 
-Merging into `main` runs CI. Production deployment requires a separate manual run of
-**Deploy worker** on `main`. The job uses the `production` environment and requires its
-`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. It serializes deployments, runs the build,
-type check and tests, applies D1 migrations, and then deploys the Worker.
+Pushes to `main` deploy `downloads-staging` using its own GitHub Environment, D1 database and
+R2 bucket. Production deployment to the new `downloads` Worker requires a new `worker-vX.Y.Z` tag
+at a commit already on `main` and approval in the `production` Environment. The workflow runs the
+build, type check and tests, verifies the bindings, and applies D1 migrations before deploying.
 
-Before dispatching the workflow, verify the Cloudflare account, current Worker version, domain
-bindings, D1 database and R2 bucket. Record the rollback Worker version, confirm restorable D1 and
-R2 backups, and agree on the rollout and rollback window. See the
-[Inkpoint migration and rollback guide](docs/inkpoint-distribution-migration.md).
+The new production Worker starts without a public route or workers.dev URL. The existing
+`inkpoint-distribution` Worker keeps serving `download.jiaqi.im` during the separate rollout.
+See the [Worker deployment guide](docs/worker-deployment.md) for environment setup, dedicated
+credentials, tag protection and local dry runs.
 
 For local development, run `pnpm --filter @inkpoint/downloads-worker dev` after `pnpm install`
 and `pnpm build`.
 
-Secrets (see `apps/worker/wrangler.toml` for the full list): `ADMIN_TOKEN`, `HMAC_SALT`,
-`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, optional `GITHUB_TOKEN`.
-
-`R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` are R2 **API tokens** (S3 credentials), not the
-Cloudflare API token used by Wrangler. The Worker needs them because the Workers binding API cannot
-sign presigned URLs.
-
-CI runs `pnpm build`, `typecheck`, `test` and `lint`, and fails if `action/publish.mjs` is out of
-date with the SDK sources.
+CI runs `pnpm build`, `typecheck`, `test` and `lint`, checks the Action bundle, and dry-runs both
+Worker deployment configurations without deployment credentials. The test suite includes the
+Worker deployment gates and the SDK release checks.
 
 ## First-time cutover runbook
 
-Order matters: the action needs a Worker that knows `/api/publish/*`, and the Worker needs
-credentials before it can sign uploads.
-
-1. **Create the R2 S3 credentials.** In the Cloudflare dashboard, R2 → _Manage R2 API Tokens_ →
-   create a token with _Object Read & Write_ on the bucket. You get an Access Key ID, a Secret
-   Access Key and the account id — those three are what the Worker signs presigned URLs with.
-2. **Set the Worker secrets.**
-   ```bash
-   cd apps/worker
-   npx wrangler secret put ADMIN_TOKEN
-   npx wrangler secret put R2_ACCOUNT_ID
-   npx wrangler secret put R2_ACCESS_KEY_ID
-   npx wrangler secret put R2_SECRET_ACCESS_KEY
-   npx wrangler secret put HMAC_SALT          # if not set already
-   ```
-3. **Deploy.** Once the production prerequisites above are met, manually run **Deploy worker**
-   from `main` during the agreed rollout window. The existing Worker serves traffic until this
-   deployment.
-4. **Register the app and mint a token** (see _Onboarding a new app_ above).
-5. **Store the token as `DOWNLOAD_CENTER_TOKEN`** in the app repository's Actions secrets.
-6. **Publish one small release** against the intended R2 endpoint. Exercise the presigned `PUT`,
-   finish the release, and confirm both the history entry and downloaded bytes.
-7. Before the first record-backed release for an existing app, verify that the version catalog,
-   mobile manifests, package URLs and fixed updater and installer addresses retain their legacy
-   contents. Plan the historical data migration and rollback with the Worker rollout.
+Bootstrap each Worker with its own runtime secrets and R2 **Object Read & Write** S3 credentials.
+Register a test app and mint a publish token in staging. Use the staging URL to exercise the
+presigned `PUT`, complete a release, and check its history and downloaded bytes. Before the first
+record-backed production release, check the historical catalog, mobile manifests, package URLs,
+updater, installer and runtime signatures. Use the [Inkpoint migration and rollback guide](docs/inkpoint-distribution-migration.md)
+to plan the production domain cutover, backups and rollback.
 
 ## Releasing the action
 
@@ -329,39 +304,22 @@ that contains it. Before switching a production caller, verify the target Worker
 
 ## SDK npm release
 
-Both packages are prepared for public release at `0.1.0` and are currently unpublished. Build and
-pack with pnpm in this checkout so it resolves the SDK's workspace dependency to the contract
-version in the tarball.
+`@jiaqili/downloads-contract` and `@jiaqili/downloads` release at matching versions. For an SDK
+change, include a Changeset generated with `pnpm exec changeset`. After the initial `0.1.0`
+bootstrap, the SDK release workflow publishes the contract first and the SDK second after an
+authenticated Changesets Release PR is merged into `main`. The workflow uses npm trusted
+publishing in the `npm-sdk` Environment.
 
 ```bash
 pnpm install --frozen-lockfile
 pnpm build:packages
 PACK_DIR="$(mktemp -d)"
-pnpm --filter @jiaqili/downloads-contract pack --out "$PACK_DIR/downloads-contract.tgz"
-pnpm --filter @jiaqili/downloads pack --out "$PACK_DIR/downloads.tgz"
-
-# Install in a fresh project outside the workspace.
-mkdir "$PACK_DIR/consumer"
-(
-  cd "$PACK_DIR/consumer" && npm init --yes &&
-    npm install --offline --ignore-scripts --no-audit --no-fund \
-      "$PACK_DIR/downloads-contract.tgz" "$PACK_DIR/downloads.tgz"
-)
-
-npm publish "$PACK_DIR/downloads-contract.tgz" --dry-run --offline --ignore-scripts
-npm publish "$PACK_DIR/downloads.tgz" --dry-run --offline --ignore-scripts
+node scripts/sdk-release-artifacts.mjs pack "$PACK_DIR" 0.1.0
+pnpm test:sdk-release
 ```
 
-For an approved public release, publish the same tarballs in order. Wait until `npm view` reports
-`0.1.0` before publishing the SDK.
-
-```bash
-npm publish "$PACK_DIR/downloads-contract.tgz" --registry https://registry.npmjs.org
-npm view @jiaqili/downloads-contract@0.1.0 version --registry https://registry.npmjs.org
-npm publish "$PACK_DIR/downloads.tgz" --registry https://registry.npmjs.org
-```
-
-Once both are public, consumers can install the SDK with `npm install @jiaqili/downloads`.
+See the [SDK release guide](docs/sdk-release.md) for the first public `0.1.0` release, GitHub App
+setup, npm trusted publisher settings and retry behavior.
 
 ## License
 

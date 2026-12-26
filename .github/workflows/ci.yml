@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -14,6 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: pnpm/action-setup@v4
 
@@ -29,12 +34,22 @@ jobs:
 
       - run: pnpm typecheck
 
+      # 包含 Worker 部署门禁以及 SDK 发布门禁、tarball 和发布顺序的本地测试。
       - run: pnpm test
 
       - name: Bundle Worker locally
         env:
           WRANGLER_SEND_METRICS: "false"
         run: pnpm --filter @inkpoint/downloads-worker exec wrangler deploy --dry-run --outdir "$RUNNER_TEMP/downloads-worker"
+
+      - name: Dry-run staging Worker configuration
+        env:
+          STAGING_D1_DATABASE_ID: 11111111-aaaa-4aaa-8aaa-111111111111
+          STAGING_PUBLIC_DOMAIN: downloads-staging.lijq1103.workers.dev
+        run: pnpm --filter @inkpoint/downloads-worker run deploy staging --dry-run
+
+      - name: Dry-run production Worker configuration
+        run: pnpm --filter @inkpoint/downloads-worker run deploy production --dry-run
 
       - run: pnpm lint
 

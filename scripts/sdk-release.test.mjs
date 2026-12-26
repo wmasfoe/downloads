@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { pushTarget } from "../apps/worker/scripts/deployment-event.mjs";
 import { lookupIntegrity, publishArchives, readArchives } from "./sdk-release-artifacts.mjs";
 import { sdkPackages } from "./sdk-release-packages.mjs";
 import { getSdkRelease, releaseBranch } from "./sdk-release-plan.mjs";
@@ -70,6 +71,41 @@ test("ordinary merges, fake release branches from forks and unmerged PRs do not 
     assert.equal(await getSdkRelease({ ...plan, associatedPulls: async () => [pr] }), "");
   }
   assert.equal(await getSdkRelease({ ...plan, associatedPulls: async () => [] }), "");
+});
+
+test("SDK release and Worker deployment gates select independent targets", async (t) => {
+  const cases = [
+    ["feature PR", "pull_request", "branch", "refs/heads/feature", false, false, null, ""],
+    ["feature push", "push", "branch", "refs/heads/feature", true, false, null, ""],
+    ["ordinary main push", "push", "branch", "refs/heads/main", false, false, "staging", ""],
+    ["SDK release on main", "push", "branch", "refs/heads/main", false, true, "staging", "0.2.0"],
+    ["new Worker tag", "push", "tag", "refs/tags/worker-v1.2.3", true, false, "production", ""],
+    ["SDK release tag", "push", "tag", "refs/tags/@jiaqili/downloads@0.2.0", true, false, null, ""],
+    ["existing Action tag", "push", "tag", "refs/tags/v1", true, false, null, ""],
+    ["future Action tag", "push", "tag", "refs/tags/v2", true, false, null, ""],
+  ];
+  for (const [name, eventName, refType, ref, created, release, worker, version] of cases) {
+    await t.test(name, async () => {
+      const payload = {
+        ...event,
+        ref,
+        created,
+        forced: false,
+        deleted: false,
+        before: created ? "0".repeat(40) : before,
+      };
+      assert.equal(pushTarget({ name: eventName, ref, refType, sha, payload }), worker);
+      assert.equal(
+        await getSdkRelease({
+          ...plan,
+          event: payload,
+          eventName,
+          manifestsChanged: () => release,
+        }),
+        version,
+      );
+    });
+  }
 });
 
 test("no manifest changes or identical versions do not release", async () => {
