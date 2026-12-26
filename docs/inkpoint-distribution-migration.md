@@ -11,6 +11,7 @@
 - 在写入第一条正式发布记录前，导出 `inkpoint/releases.json`、`inkpoint/version.json`、`inkpoint/desktop/updater.json`、`inkpoint/desktop/install.sh`、`inkpoint/desktop/install.ps1`，以及 AI 清单、签名和版本化对象键清单。记录每个关键对象的长度和摘要，保存已发布客户端可访问的 URL、各平台、版本及指针关系。
 - 对空库和含旧 `releases`、`release_assets` 及统计记录的库分别预演 D1 迁移。`0004_release_upload_generations.sql` 为现有表追加字段，已发布记录保留原 ID 和对象键，存量草稿必须重新登记以换取新 ID 和暂存上传地址。切换前暂停旧发布端并等旧上传地址过期，或先确认旧上传权限已撤销。迁移本身不会撤销已经签发的旧上传地址。
 - 将旧 HTTP 返回与候选 Worker 的返回按版本、分类、平台和文件逐项比较。检查历史列表和旧版本详情、移动端最后发布版本、二进制直链、各端 latest、安装脚本、插件及历史入口。旧对象能直接下载只证明字节仍可访问。目录和版本 API 仍需核对历史与新记录的合并结果。
+- 如果旧桶只保留 `inkpoint/android/latest.apk` 且没有 Android 版本元数据，首个 stable 草稿和 beta 发布期间，两个域的 Android latest 及别名继续返回旧包。首个 stable 发布完成后接管这些入口，撤回最后一个可用 stable 后入口返回 `404`。
 - 首次正式试发前在隔离环境验证完整签名套件、真实 R2 PUT、发布重试、撤回、频道隔离和固定 updater、脚本指针的一致性。预发布显式指定 `beta`，并核对其版本化下载与稳定指针。保留 GitHub Release、tap 和 AppImage zsync 的独立发布路径。
 - 在两个域预热 history、version、updater、latest 和安装脚本后完成发布，再撤回并重新验证所有入口。公开读取会实时核对 D1 状态，记录驱动响应带 `no-store`。旧缓存条目的清理由两个域的实际请求验证，部署切换时还须在各地区核查缓存。
 - 桌面 updater 保留 `https://raw.githubusercontent.com/wmasfoe/homebrew-tap/main/md-editor-latest.json` 作为独立备用端点。备用清单中的包 URL 应直达可访问的 GitHub Release，并与各平台的签名相配。首端点返回可接受的清单后，缺平台、下载失败或验签失败可能仍停留在首端点。验收需分别模拟首端点不可达、备用源可达，以及首端点已选包的失败场景。[已核对的 tap 清单](https://github.com/wmasfoe/homebrew-tap/blob/8c221516df40e0c9eef7b65d508fa4da273e1961/md-editor-latest.json)

@@ -130,6 +130,10 @@ upload signature requires a new registration of the draft. Use `createRelease`, 
 `yankRelease` and `purge` for direct v1 API calls. The Node entry also exposes `listReleases` and
 `getVersionManifest`.
 
+`yankRelease()` resolves to the `ReleaseRecord` directly. The HTTP `DELETE` response still uses
+`{ release }`. JavaScript callers upgrading from an earlier SDK that returned the HTTP wrapper
+should read `result.status` where they previously read `result.release.status`.
+
 Keep the publish token in a CI secret or the environment of a trusted Node process. Browser and
 desktop/mobile application bundles should use public reads and signed downloads.
 
@@ -209,6 +213,11 @@ appears at `/<app>/`, `/<app>/desktop/`, `/api/<app>/releases` and `/api/<app>/v
 
 The Worker additionally keeps serving the pre-record legacy routes (`/releases`, `/<app>/<version>`,
 `/<app>/<version>/<file>`) so links that are already in the wild keep working.
+
+When Inkpoint has no Android version metadata, its stable Android routes and aliases serve the
+historical `inkpoint/android/latest.apk` object until a stable Android release takes over. Stable
+drafts and beta releases leave that fixed APK available. If the last eligible stable publication
+is withdrawn, the stable Android routes return `404`.
 
 ### Pointer assets
 

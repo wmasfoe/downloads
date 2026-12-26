@@ -155,11 +155,12 @@ async function serveLegacyLatest(
     }
   }
 
-  // The old aliases can be used with matching version metadata, or in the legacy-only
-  // configuration where there are no D1-managed publishes or withdrawals.
+  // Android's unversioned APK stays live until a stable publication takes ownership.
+  // serveLatest already handles found and blocked stable releases before calling this function.
   const unversionedLegacy =
     !version &&
-    (!db ||
+    (category === "android" ||
+      !db ||
       !(await db
         .prepare("SELECT 1 FROM releases WHERE app_id = ? AND category = ? LIMIT 1")
         .bind(app, category)

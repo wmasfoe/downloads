@@ -10,6 +10,16 @@ import { createFakeR2 } from "./support/r2.ts";
 
 const OLD = "https://download.jiaqi.im";
 const NEW = "https://downloads.jiaqi.im";
+const androidLatestPaths = [
+  "/inkpoint/android/latest",
+  "/inkpoint/android/latest.apk",
+  "/inkpoint/mobile/latest",
+  "/inkpoint/mobile/latest.apk",
+  "/android/latest",
+  "/android/latest.apk",
+  "/mobile/latest",
+  "/mobile/latest.apk",
+];
 
 function setup() {
   const db = createTestD1();
@@ -153,35 +163,84 @@ describe("public read state and isolation", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("serves an unversioned Inkpoint Android APK on both domains only when D1 has no Android records", async () => {
+  it.each([
+    { state: "a stable draft", draft: true, beta: false },
+    { state: "a published beta", draft: false, beta: true },
+    { state: "a stable draft and a published beta", draft: true, beta: true },
+  ])("keeps the unversioned Android APK with $state on both domains", async ({ draft, beta }) => {
+    const { env, bucket, release } = setup();
+    const raw = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0xff, 0x00]);
+    const missingAsset = expect.stringContaining("Release asset not found");
+    await bucket.put("inkpoint/android/latest.apk", raw);
+    await bucket.put("otherapp/android/latest.apk", "isolated fixed apk");
+    if (draft) {
+      await release("inkpoint", "1.0.0", "android", {
+        status: "draft",
+        files: [["draft.apk", "android", "none", "staged draft"]],
+      });
+      await bucket.put("inkpoint/android/1.0.0/draft.apk", "old key occupied by draft");
+    }
+    if (beta) {
+      await release("inkpoint", "2.0.0", "android", {
+        channel: "beta",
+        files: [["beta.apk", "android", "none", "published beta"]],
+      });
+    }
+    for (const origin of [OLD, NEW]) {
+      for (const path of androidLatestPaths) {
+        const apk = await get(env, path, origin);
+        expect(apk.status).toBe(200);
+        expect(apk.headers.get("Cache-Control")).toBe("no-store");
+        expect(apk.headers.get("Content-Type")).toBe("application/vnd.android.package-archive");
+        expect(new Uint8Array(await apk.arrayBuffer())).toEqual(raw);
+
+        const head = await get(env, path, origin, { method: "HEAD" });
+        expect(head.status).toBe(200);
+        expect(head.headers.get("ETag")).toBe(apk.headers.get("ETag"));
+        expect(await head.text()).toBe("");
+
+        const partial = await get(env, path, origin, { headers: { Range: "bytes=2-4" } });
+        expect(partial.status).toBe(206);
+        expect(partial.headers.get("Content-Range")).toBe("bytes 2-4/6");
+        expect(new Uint8Array(await partial.arrayBuffer())).toEqual(raw.subarray(2, 5));
+      }
+      expect((await get(env, "/otherapp/android/latest", origin)).status).toBe(404);
+      expect((await get(env, "/inkpoint/android/1.0.0/draft.apk", origin)).status).toBe(404);
+      const versioned = await get(env, "/inkpoint/android/2.0.0/beta.apk", origin);
+      expect(versioned.status).toBe(beta ? 200 : 404);
+      expect(await versioned.text()).toEqual(beta ? "published beta" : missingAsset);
+    }
+  });
+
+  it("replaces the fixed legacy APK on stable completion and keeps it hidden after withdrawal", async () => {
     const { env, bucket, db, release } = setup();
     await bucket.put("inkpoint/android/latest.apk", "legacy fixed apk");
-    await bucket.put("otherapp/android/latest.apk", "isolated fixed apk");
+    const missingApk = expect.stringContaining("Android release artifact not found");
+    const assertLatest = async (status: number, body?: string) => {
+      for (const origin of [OLD, NEW]) {
+        for (const path of androidLatestPaths) {
+          const response = await get(env, path, origin);
+          expect(response.status).toBe(status);
+          expect(await response.text()).toEqual(body ?? missingApk);
+        }
+      }
+    };
 
-    for (const origin of [OLD, NEW]) {
-      const apk = await get(env, "/inkpoint/android/latest", origin);
-      expect(apk.status).toBe(200);
-      expect(apk.headers.get("Cache-Control")).toBe("no-store");
-      expect(apk.headers.get("Content-Type")).toBe("application/vnd.android.package-archive");
-      expect(await apk.text()).toBe("legacy fixed apk");
-      expect((await get(env, "/otherapp/android/latest", origin)).status).toBe(404);
-    }
-
-    const id = await release("inkpoint", "1.0.0", "android", { status: "draft" });
-    for (const origin of [OLD, NEW]) {
-      expect((await get(env, "/inkpoint/android/latest", origin)).status).toBe(404);
-    }
+    await assertLatest(200, "legacy fixed apk");
+    const id = await release("inkpoint", "1.0.0", "android", {
+      status: "draft",
+      files: [["stable.apk", "android", "none", "stable bytes"]],
+    });
+    await assertLatest(200, "legacy fixed apk");
     await db
       .prepare("UPDATE releases SET status = 'published', published_at = created_at WHERE id = ?")
       .bind(id)
       .run();
-    for (const origin of [OLD, NEW]) {
-      expect((await get(env, "/inkpoint/android/latest", origin)).status).toBe(404);
-    }
+    await assertLatest(200, "stable bytes");
+    bucket.objects.delete(`test-storage/${id}/stable.apk`);
+    await assertLatest(404);
     await db.prepare("UPDATE releases SET status = 'yanked' WHERE id = ?").bind(id).run();
-    for (const origin of [OLD, NEW]) {
-      expect((await get(env, "/inkpoint/android/latest", origin)).status).toBe(404);
-    }
+    await assertLatest(404);
   });
 
   it("merges the old mobile catalog, deduplicates by category and keeps tombstones authoritative", async () => {
