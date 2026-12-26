@@ -7,9 +7,8 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
-    "db:migrate": "wrangler d1 migrations apply inkpoint-download-analytics --remote",
-    "db:migrate:local": "wrangler d1 migrations apply inkpoint-download-analytics --local",
+    "deploy": "node scripts/deploy-worker.mjs",
+    "db:migrate:local": "wrangler d1 migrations apply DOWNLOAD_ANALYTICS --local",
     "build": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"

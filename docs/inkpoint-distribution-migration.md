@@ -1,10 +1,10 @@
 # Inkpoint 分发迁移与回滚
 
-## 部署接管
+## 新 Worker 部署与域名切换
 
 1. 生产交接前核对 Cloudflare 账户、`inkpoint-distribution` 正在服务的 Worker 版本、域名绑定、`inkpoint-releases` 桶和 `inkpoint-download-analytics` 库。记录可回滚的 Worker 版本，确认 D1、R2 快照可恢复，并约定切换和回滚窗口。核查报告以 downloads `499bf353` 和 md-editor `28136e3` 为基线。历史 Actions 存在凭证缺失时跳过部署的成功运行，生产部署版本须由运维在 Cloudflare 核实。[历史部署运行](https://github.com/wmasfoe/downloads/actions/runs/46607282966)
-2. 交接时暂停发版，停止 md-editor 的 Worker 部署入口和手工交叉部署。合并到 `main` 只运行 CI。完成资源和备份核对后，在约定窗口从 `downloads` 仓库的 `main` 手动运行 `Deploy worker`，将该工作流作为唯一的生产部署来源。确认同名 Worker 和绑定指向步骤 1 核对的资源。工作流要求 `production` 环境具有 `CLOUDFLARE_API_TOKEN` 和 `CLOUDFLARE_ACCOUNT_ID`，通过校验后先应用增量 D1 迁移，再部署 Worker。
-3. 先沿用 `download.jiaqi.im` 直服和现有生产默认域。以后如需接入 `downloads.jiaqi.im`，先由运维验证新域的 TLS、路由和相同后端，保留旧域直接响应。SDK 发布使用明确的目标 URL，避免跨域跳转影响 POST 和授权头。
+2. 按 [Worker 双环境部署](worker-deployment.md) 启用 staging 和 production。合并到 `main` 部署测试 Worker `downloads-staging`。只有推送严格的 `worker-vX.Y.Z` 新标签，且标签提交已经在 `main` 上，才可申请生产部署。完成资源、备份和旧版 D1 兼容性核对后审批。工作流先迁移共享 D1，再部署新 Worker `downloads`。确认它绑定步骤 1 的资源，并保持无自定义域、无公开 `workers.dev` 或版本 URL。旧 Worker 和旧域继续直接服务。
+3. 域名和发布端切换单独安排维护窗口。切换前暂停发版和旧发布端，确认候选 Worker 的历史兼容性。若接入 `downloads.jiaqi.im`，先由运维验证新域的 TLS、路由和相同后端，保留旧域直接响应。SDK 发布使用明确的目标 URL，避免跨域跳转影响 POST 和授权头。
 
 ## 历史核对与首发门槛
 
@@ -23,7 +23,7 @@
 新域滚动切换须满足以下条件。
 
 1. 预先生成新域专用的 `manifest.json`，将四个平台的归档 URL 精确写为 `https://downloads.jiaqi.im/inkpoint/ai/runtime/<runtimeVersion>/<runtimeVersion>-<platform>.tar.gz`。对这些最终字节签名，生成对应的 `manifest.json.sig`。用目标客户端信任的公钥验证签名，并核对归档长度与摘要。
-2. 在 `inkpoint-releases` 上传一对不可变对象，键为 `inkpoint/ai/runtime-manifests/downloads.jiaqi.im/<revision>/manifest.json` 和同目录 `manifest.json.sig`，再在 Worker `[vars]` 设置 `AI_RUNTIME_NEW_DOMAIN_MANIFEST_REVISION` 为该 `revision`。修订只允许以小写 ASCII 字母或数字开头，可跟小写 ASCII 字母、数字、点或连字符。每次换清单对使用新修订并保留上一个修订。归档仍从共享的 `inkpoint/ai/runtime/<runtimeVersion>/<archive>` 读取。
+2. 在 `inkpoint-releases` 上传一对不可变对象，键为 `inkpoint/ai/runtime-manifests/downloads.jiaqi.im/<revision>/manifest.json` 和同目录 `manifest.json.sig`，再通过独立的域名迁移变更，在新域使用的 Worker 部署配置中设置 `AI_RUNTIME_NEW_DOMAIN_MANIFEST_REVISION` 为该 `revision`。修订只允许以小写 ASCII 字母或数字开头，可跟小写 ASCII 字母、数字、点或连字符。每次换清单对使用新修订并保留上一个修订。归档仍从共享的 `inkpoint/ai/runtime/<runtimeVersion>/<archive>` 读取。
 3. 配置前，新域运行时路径返回 404。选择修订后，任一清单对象缺失时两条清单端点均返回 404。Worker 检查新清单对存在并透传字节。同源 URL、包摘要与签名有效性由发布侧和实际客户端验证。两条清单 URL 可独立被缓存，切换修订时按域同时清理需要刷新的清单和签名，复核客户端重试和多地区响应。
 4. 在两个域对已部署版本实测清单对字节、验签、`HEAD` 元数据、四个平台的归档下载与 `Range` 续传。通过后才让支持新域的新版客户端逐步采用新域。旧域继续服务存量客户端。运行时发布与桌面 updater 的 GitHub/tap 回退是两条独立路径，运行时 Worker 只读 R2。
 
@@ -38,4 +38,4 @@
 
 ## 验证范围
 
-CI 可从 PR 本地打包 Worker。生产部署工作流仅接受 `main` 上的手动运行，缺任一部署凭证会在迁移前失败。Cloudflare 实际版本、生产 D1／R2 内容、真实发行包验签和地区网络表现属于切换验收。
+CI 可从 PR 本地打包 Worker。生产部署工作流要求受保护的标签推送和生产环境审批，缺任一部署凭据或 D1 目标无法核实时会在写入前失败。Cloudflare 实际版本、生产 D1／R2 内容、真实发行包验签和地区网络表现属于独立的切换验收。
