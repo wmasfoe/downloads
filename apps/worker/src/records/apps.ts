@@ -9,6 +9,8 @@ import type { Env } from "../types.ts";
 import type { AppRow } from "./db.ts";
 import { RecordError } from "./db.ts";
 
+export const LEGACY_APP_ID = "inkpoint";
+
 export interface AppRecord {
   id: string;
   displayName: string;
@@ -33,7 +35,7 @@ function toAppRecord(row: AppRow): AppRecord {
 
 export async function listApps(db: D1Database): Promise<AppRecord[]> {
   const { results } = await db.prepare("SELECT * FROM apps ORDER BY created_at ASC").all<AppRow>();
-  return (results ?? []).map(toAppRecord);
+  return (results ?? []).filter((row) => isPublicAppId(row.id)).map(toAppRecord);
 }
 
 export async function getApp(db: D1Database, id: string): Promise<AppRecord | null> {
@@ -50,6 +52,27 @@ export interface RegisterAppInput {
 
 /** 应用 id 会进入 URL 与 R2 对象键，必须收紧到安全字符集。 */
 const APP_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const RESERVED_APP_IDS = new Set([
+  "api",
+  "admin",
+  "publish",
+  "purge-cache",
+  "gh",
+  "plugins",
+  "releases",
+  "history",
+  "portal",
+  "desktop",
+  "android",
+  "mobile",
+  "ios",
+  "ios-ipa",
+  "version",
+]);
+
+export function isPublicAppId(id: string): boolean {
+  return APP_ID_PATTERN.test(id) && !RESERVED_APP_IDS.has(id);
+}
 
 export async function registerApp(db: D1Database, input: RegisterAppInput): Promise<AppRecord> {
   if (!APP_ID_PATTERN.test(input.id)) {
@@ -57,6 +80,12 @@ export async function registerApp(db: D1Database, input: RegisterAppInput): Prom
       "app id must be lowercase alphanumeric with dashes, 1-32 characters (e.g. inkpoint)",
       { status: 400, code: "invalid_request" },
     );
+  }
+  if (!isPublicAppId(input.id)) {
+    throw new RecordError(`app id '${input.id}' is reserved`, {
+      status: 400,
+      code: "invalid_request",
+    });
   }
 
   const existing = await getApp(db, input.id);
@@ -85,7 +114,7 @@ export async function registerApp(db: D1Database, input: RegisterAppInput): Prom
     )
     .run();
 
-  knownAppIdsCache = null;
+  knownAppIdsCache.delete(db);
   return record;
 }
 
@@ -96,22 +125,23 @@ export async function registerApp(db: D1Database, input: RegisterAppInput): Prom
  * 而应用注册是低频操作，60 秒的滞后完全可以接受。
  */
 const KNOWN_APPS_TTL_MS = 60_000;
-let knownAppIdsCache: { ids: Set<string>; expiresAt: number } | null = null;
+let knownAppIdsCache = new WeakMap<D1Database, { ids: Set<string>; expiresAt: number }>();
 
 export async function knownAppIds(
   db: D1Database | undefined,
   now = Date.now(),
 ): Promise<Set<string>> {
   if (!db) return new Set();
-  if (knownAppIdsCache && knownAppIdsCache.expiresAt > now) return knownAppIdsCache.ids;
+  const cached = knownAppIdsCache.get(db);
+  if (cached && cached.expiresAt > now) return cached.ids;
 
   const { results } = await db.prepare("SELECT id FROM apps").all<{ id: string }>();
-  const ids = new Set((results ?? []).map((row) => row.id));
-  knownAppIdsCache = { ids, expiresAt: now + KNOWN_APPS_TTL_MS };
+  const ids = new Set((results ?? []).map((row) => row.id).filter(isPublicAppId));
+  knownAppIdsCache.set(db, { ids, expiresAt: now + KNOWN_APPS_TTL_MS });
   return ids;
 }
 
 /** 测试用：清空 isolate 缓存，避免用例之间互相污染。 */
 export function resetKnownAppIdsCache(): void {
-  knownAppIdsCache = null;
+  knownAppIdsCache = new WeakMap();
 }

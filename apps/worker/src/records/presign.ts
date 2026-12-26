@@ -4,18 +4,29 @@
  *
  * 为什么必须预签名而不是让 CI 把文件 POST 给 Worker：Cloudflare 的入站请求体上限是
  * 100MB（Free/Pro 域），而 AppImage 已有 92MB，走 Worker 中转等于给发布通道设了个硬顶。
- * 预签名让字节流直接从 CI 进 R2，Worker 只签发一次性地址。
+ * 预签名让字节流直接从 CI 进 R2 的暂存区。URL 到期前可用于重试，不能写正式对象。
  *
  * 注意：R2 的 Workers binding 无法签名，签名走 S3 兼容 API（aws4fetch 在 Workers 里可用）。
  */
 
 import { AwsClient } from "aws4fetch";
+import type { ReleaseCategory, ReleaseChannel } from "@inkpoint/downloads-contract";
 import type { Env } from "../types.ts";
 import { RecordError } from "./db.ts";
 
 const DEFAULT_EXPIRES_SECONDS = 3600;
 /** S3 预签名上限 7 天。 */
 const MAX_EXPIRES_SECONDS = 604800;
+const STAGING_PREFIX = "release-staging/";
+
+export function releaseStagingKey(
+  release: { app: string; category: ReleaseCategory; channel: ReleaseChannel; version: string },
+  generation: string,
+  fileName: string,
+): string {
+  const { app, category, channel, version } = release;
+  return STAGING_PREFIX + [app, category, channel, version, generation, fileName].join("/");
+}
 
 interface PresignConfig {
   accountId: string;
@@ -66,6 +77,12 @@ export async function presignPut(
   objectKey: string,
   options: { contentType?: string; expiresInSeconds?: number } = {},
 ): Promise<PresignedUpload> {
+  if (!objectKey.startsWith(STAGING_PREFIX)) {
+    throw new RecordError("only staging objects may be presigned", {
+      status: 400,
+      code: "invalid_request",
+    });
+  }
   const config = readConfig(env);
   if (!config) {
     throw new RecordError(

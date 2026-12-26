@@ -2,9 +2,6 @@
  * @file manifest.ts
  * @description 把发布记录投影成对外清单（`/api/:app/releases` 与 `version.json`）。
  *
- * 这层是「记录驱动」的关键：清单不再猜 GitHub Release 的 tag 语义，而是直接读
- * `releases` / `release_assets`。返回值 `null` 表示该应用在记录库里还没有任何已发布版本，
- * 调用方据此回落到历史链路（R2 releases.json → GitHub → 内置快照）。
  */
 
 import {
@@ -30,7 +27,7 @@ function tagNameFor(record: ReleaseRecord): string {
   return `v${record.version}`;
 }
 
-function toReleaseInfo(record: ReleaseRecord, baseUrl: string): ReleaseInfo {
+export function toReleaseInfo(record: ReleaseRecord, baseUrl: string): ReleaseInfo {
   const assets: ReleaseAssetInfo[] = record.assets
     .filter((asset) => asset.primary)
     .map((asset) => ({
@@ -50,24 +47,36 @@ function toReleaseInfo(record: ReleaseRecord, baseUrl: string): ReleaseInfo {
     tagName: tagNameFor(record),
     publishedAt: record.publishedAt ?? record.createdAt,
     isLatest: false,
-    isPrerelease: record.channel === "beta",
+    isPrerelease: !isStableRelease(record),
     releaseNotesUrl: record.releaseNotesUrl ?? `${baseUrl}/${record.app}/${record.category}/`,
     assets,
     category: record.category,
   };
 }
 
-/** beta 通道的版本会出现在历史列表里，但不能抢走 `latest`：客户端只应被引导到稳定版。 */
-function stableOnly(list: ReleaseInfo[]): ReleaseInfo[] {
-  return list.filter((release) => !release.isPrerelease);
+export const RELEASE_CATEGORIES = ["desktop", "android", "ios"] as const;
+
+export function isStableVersion(version: string): boolean {
+  return /^\d+\.\d+\.\d+(?:\+[0-9A-Za-z.-]+)?$/.test(version);
 }
 
-/** 一组版本里的最大 semver（与发布顺序无关）。 */
-function newestVersion(list: ReleaseInfo[]): string | undefined {
-  return list
-    .map((release) => release.version)
-    .toSorted(compareSemver)
-    .at(-1);
+export function isStableRelease(record: ReleaseRecord): boolean {
+  return record.channel === "stable" && isStableVersion(record.version);
+}
+
+export function newestStableRelease(
+  records: ReleaseRecord[],
+  category: ReleaseCategory,
+): ReleaseRecord | undefined {
+  return records
+    .filter(
+      (record) =>
+        record.status === "published" && record.category === category && isStableRelease(record),
+    )
+    .toSorted(
+      (a, b) => compareSemver(b.version, a.version) || b.createdAt.localeCompare(a.createdAt),
+    )
+    .at(0);
 }
 
 function latestSummary(release: ReleaseInfo | undefined): PlatformLatestSummary | undefined {
@@ -91,41 +100,50 @@ export async function buildManifestFromRecords(
   records: ReleaseRecord[],
   baseUrl: string,
 ): Promise<ReleasesManifest | null> {
-  if (records.length === 0) return null;
+  const published = records.filter((record) => record.status === "published");
+  return published.length
+    ? summarizeReleases(
+        app,
+        published.map((record) => toReleaseInfo(record, baseUrl)),
+      )
+    : null;
+}
 
-  const releases = records
-    .map((record) => toReleaseInfo(record, baseUrl))
+export function summarizeReleases(
+  app: string,
+  entries: ReleaseInfo[],
+  eligibleForLatest: (release: ReleaseInfo) => boolean = (release) =>
+    !release.isPrerelease && isStableVersion(release.version),
+): ReleasesManifest {
+  const releases = entries
+    .map((release) => ({ ...release, isLatest: false }))
     .toSorted((a, b) => b.publishedAt.localeCompare(a.publishedAt));
 
-  const byCategory = (category: ReleaseCategory): ReleaseInfo[] =>
-    releases.filter((release) => release.category === category);
-
-  const desktop = byCategory("desktop");
-  const android = byCategory("android");
-  const ios = byCategory("ios");
-
-  const latestDesktopVersion = newestVersion(stableOnly(desktop));
-  const latestAndroidVersion = newestVersion(stableOnly(android));
-  const latestIosVersion = newestVersion(stableOnly(ios));
-
-  // 每个分类只标记排序后的第一条稳定版，与历史清单的 isLatest 语义保持一致。
-  for (const list of [desktop, android, ios]) {
-    const first = stableOnly(list)[0];
-    if (first) first.isLatest = true;
+  function latest(category: ReleaseCategory): ReleaseInfo | undefined {
+    const release = releases
+      .filter((entry) => entry.category === category && eligibleForLatest(entry))
+      .toSorted((a, b) => compareSemver(b.version, a.version))
+      .at(0);
+    if (release) release.isLatest = true;
+    return release;
   }
+
+  const desktop = latest("desktop");
+  const android = latest("android");
+  const ios = latest("ios");
 
   return {
     app,
     updatedAt: releases[0]?.publishedAt ?? new Date().toISOString(),
     total: releases.length,
-    latestVersion: latestDesktopVersion ?? latestAndroidVersion ?? latestIosVersion ?? "",
-    latestDesktopVersion,
-    latestAndroidVersion,
-    latestIosVersion,
+    latestVersion: desktop?.version ?? android?.version ?? ios?.version ?? "",
+    latestDesktopVersion: desktop?.version,
+    latestAndroidVersion: android?.version,
+    latestIosVersion: ios?.version,
     latestReleases: {
-      desktop: latestSummary(desktop.find((release) => release.version === latestDesktopVersion)),
-      android: latestSummary(android.find((release) => release.version === latestAndroidVersion)),
-      ios: latestSummary(ios.find((release) => release.version === latestIosVersion)),
+      desktop: latestSummary(desktop),
+      android: latestSummary(android),
+      ios: latestSummary(ios),
     },
     releases,
   };
@@ -176,16 +194,9 @@ export async function buildVersionManifestFromRecords(
 ): Promise<AppVersionManifest | null> {
   if (records.length === 0) return null;
 
-  const stable = records.filter((record) => record.channel === "stable");
-  const newest = (category: ReleaseCategory): ReleaseRecord | undefined =>
-    stable
-      .filter((record) => record.category === category)
-      .toSorted((a, b) => compareSemver(a.version, b.version))
-      .at(-1);
-
-  const desktop = newest("desktop");
-  const android = newest("android");
-  const ios = newest("ios");
+  const desktop = newestStableRelease(records, "desktop");
+  const android = newestStableRelease(records, "android");
+  const ios = newestStableRelease(records, "ios");
 
   const manifest: AppVersionManifest = {
     app,
@@ -284,7 +295,8 @@ export async function buildVersionManifestFromRecords(
 const SLUG_MATCHERS: Record<string, (platform: string, arch: string) => boolean> = {
   macos: (platform, arch) => platform === "macos-arm64" && arch !== "x64",
   "macos-arm64": (platform, arch) => platform === "macos-arm64" && arch !== "x64",
-  "macos-x64": (platform) => platform === "macos-x64",
+  "macos-x64": (platform, arch) =>
+    platform === "macos-x64" || (platform === "macos-arm64" && arch === "universal"),
   windows: (platform) => platform === "windows-x64",
   "windows-x64": (platform) => platform === "windows-x64",
   "windows-arm64": (platform) => platform === "windows-arm64",
@@ -293,6 +305,34 @@ const SLUG_MATCHERS: Record<string, (platform: string, arch: string) => boolean>
   "linux-deb": (platform, arch) => platform === "linux-deb" && arch !== "arm64",
   "linux-deb-arm64": (platform, arch) => platform === "linux-deb" && arch === "arm64",
 };
+
+const DESKTOP_ALIASES = new Map([
+  ["mac", "macos"],
+  ["mac-arm64", "macos-arm64"],
+  ["mac-intel", "macos-x64"],
+  ["win", "windows"],
+  ["win-x64", "windows-x64"],
+  ["win-arm64", "windows-arm64"],
+  ["linux-x64", "linux"],
+  ["linux-amd64", "linux"],
+  ["appimage", "linux"],
+  ["linux-aarch64", "linux-arm64"],
+  ["appimage-arm64", "linux-arm64"],
+  ["deb", "linux-deb"],
+  ["deb-x64", "linux-deb"],
+  ["linux-deb-aarch64", "linux-deb-arm64"],
+  ["deb-arm64", "linux-deb-arm64"],
+  ["deb-aarch64", "linux-deb-arm64"],
+]);
+
+export function desktopSlug(value: string): string | undefined {
+  const slug = value.toLowerCase();
+  return DESKTOP_ALIASES.get(slug) ?? (Object.hasOwn(SLUG_MATCHERS, slug) ? slug : undefined);
+}
+
+export function matchDesktopSlot(slug: string, platform: string, arch: string): boolean {
+  return SLUG_MATCHERS[slug]?.(platform, arch) ?? false;
+}
 
 export interface LatestAsset {
   version: string;
@@ -312,19 +352,14 @@ export function findLatestAsset(
   category: ReleaseCategory = "desktop",
 ): LatestAsset | null {
   const matcher =
-    SLUG_MATCHERS[slug] ??
+    SLUG_MATCHERS[desktopSlug(slug) ?? ""] ??
     (slug === "android" || slug === "ios" ? (platform: string) => platform === slug : undefined);
   if (!matcher) return null;
 
-  const candidates = records
-    .filter((record) => record.category === category && record.channel === "stable")
-    .toSorted((a, b) => compareSemver(b.version, a.version));
-
-  for (const record of candidates) {
-    const asset = pickDesktopAsset(record, matcher);
-    if (asset) {
-      return { version: record.version, fileName: asset.fileName, objectKey: asset.objectKey };
-    }
-  }
-  return null;
+  const record = newestStableRelease(records, category);
+  if (!record) return null;
+  const asset = pickDesktopAsset(record, matcher);
+  return asset
+    ? { version: record.version, fileName: asset.fileName, objectKey: asset.objectKey }
+    : null;
 }

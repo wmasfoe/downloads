@@ -7,7 +7,7 @@ import {
   findLatestAsset,
 } from "../src/records/manifest.ts";
 import { createTestD1, seedApp } from "./support/d1.ts";
-import { createFakeR2, uploadToFakeR2 } from "./support/r2.ts";
+import { createPublicationR2 } from "./support/publication-r2.ts";
 
 function asset(
   fileName: string,
@@ -159,7 +159,7 @@ describe("buildManifestFromRecords", () => {
 describe("record-driven manifest ignores stale fallback data", () => {
   it("end to end: draft → upload → publish → latest resolves the new object", async () => {
     const db = createTestD1();
-    const bucket = createFakeR2();
+    const bucket = createPublicationR2();
     seedApp(db);
 
     const { release: draft } = await upsertDraft(db, {
@@ -170,7 +170,6 @@ describe("record-driven manifest ignores stale fallback data", () => {
       assets: [
         {
           fileName: "Inkpoint_0.21.2_aarch64.dmg",
-          objectKey: "inkpoint/desktop/0.21.2/Inkpoint_0.21.2_aarch64.dmg",
           platform: "macos-arm64",
           arch: "arm64",
           contentType: "application/x-apple-diskimage",
@@ -179,17 +178,17 @@ describe("record-driven manifest ignores stale fallback data", () => {
       ],
     });
 
-    await uploadToFakeR2(bucket, "inkpoint/desktop/0.21.2/Inkpoint_0.21.2_aarch64.dmg", "binary");
-    await completeRelease(db, bucket, "inkpoint", draft.id);
+    await bucket.put(draft.assets[0].objectKey, "binary");
+    const published = await completeRelease(db, bucket, "inkpoint", draft.id);
 
     const records = await listPublishedReleases(db, "inkpoint");
     expect(findLatestAsset(records, "macos")).toMatchObject({
       version: "0.21.2",
-      objectKey: "inkpoint/desktop/0.21.2/Inkpoint_0.21.2_aarch64.dmg",
+      objectKey: published.assets[0].objectKey,
     });
 
     const manifest = await buildVersionManifestFromRecords("inkpoint", records, "https://dl.test");
-    expect(manifest?.desktop?.assets.macos_arm64?.sha256).toBeUndefined();
+    expect(manifest?.desktop?.assets.macos_arm64?.sha256).toBe(published.assets[0].sha256);
     expect(manifest?.desktop?.assets.macos_arm64?.sizeBytes).toBe(6);
   });
 });

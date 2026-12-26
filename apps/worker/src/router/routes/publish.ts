@@ -8,7 +8,6 @@
  */
 
 import {
-  buildObjectKey,
   classifyAssetFile,
   getMimeType,
   isPrimaryDownloadAsset,
@@ -33,11 +32,24 @@ import {
   mintToken,
   revokeToken,
 } from "../../records/tokens.ts";
-import { defaultPurgeUrls, purgeEdgeCache } from "../purge.ts";
+import { purgeAppCaches, purgeAppCacheUrls } from "../purge.ts";
 
 const CATEGORIES = new Set<ReleaseCategory>(["desktop", "android", "ios"]);
 const CHANNELS = new Set<ReleaseChannel>(["stable", "beta"]);
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+const ASSET_PLATFORMS = new Set<ReleasePlatform>([
+  "macos-arm64",
+  "macos-x64",
+  "windows-x64",
+  "windows-arm64",
+  "linux-appimage",
+  "linux-deb",
+  "android",
+  "ios",
+  "updater",
+  "other",
+]);
+const ASSET_ARCHES = new Set<AssetArch>(["arm64", "x64", "universal", "none"]);
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body, null, 2), {
@@ -76,6 +88,14 @@ async function readJsonBody<T>(request: Request): Promise<T> {
   }
 }
 
+function optionalText(value: unknown, name: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") {
+    throw new RecordError(`${name} must be a string`, { status: 400, code: "invalid_request" });
+  }
+  return value;
+}
+
 /**
  * 文件名会进入对象键与 URL，必须挡掉路径穿越与控制字符：
  * 一个 `../other-app/x` 就能把发布写到别的应用目录下。
@@ -90,7 +110,12 @@ function validateFileName(fileName: unknown): string {
       code: "invalid_request",
     });
   }
-  if (fileName.includes("/") || fileName.includes("\\") || fileName.includes("..")) {
+  if (
+    fileName === "." ||
+    fileName.includes("/") ||
+    fileName.includes("\\") ||
+    fileName.includes("..")
+  ) {
     throw new RecordError(`asset.fileName must be a plain file name: ${fileName}`, {
       status: 400,
       code: "invalid_request",
@@ -172,14 +197,27 @@ function normalizeAssets(assets: unknown): NormalizedAsset[] {
     }
     seen.add(fileName);
 
+    const sha256 = optionalText(asset.sha256, "asset.sha256")?.toLowerCase();
+    const contentType = optionalText(asset.contentType, "asset.contentType");
+    if (
+      (sha256 !== undefined && !/^[0-9a-f]{64}$/.test(sha256)) ||
+      (contentType !== undefined && !/^[\x20-\x7e]+$/.test(contentType)) ||
+      (asset.platform !== undefined && !ASSET_PLATFORMS.has(asset.platform)) ||
+      (asset.arch !== undefined && !ASSET_ARCHES.has(asset.arch))
+    ) {
+      throw new RecordError(`invalid asset metadata for ${fileName}`, {
+        status: 400,
+        code: "invalid_request",
+      });
+    }
     const inferred = classifyAssetFile(fileName);
     return {
       fileName,
       // 分类与发布声明不一致时以声明为准，但默认相信文件名推断。
       platform: asset.platform ?? inferred.platform,
       arch: asset.arch ?? inferred.arch,
-      contentType: asset.contentType ?? getMimeType(fileName),
-      sha256: asset.sha256,
+      contentType: contentType ?? getMimeType(fileName),
+      sha256,
       isPrimary: isPrimaryDownloadAsset(fileName),
     };
   });
@@ -207,7 +245,7 @@ async function handleCreateRelease(context: RouterContext, app: string): Promise
   // 先判应用是否存在：未注册的应用返回 404，避免让人以为是凭证问题。
   await requireRegisteredApp(db, app);
 
-  const auth = await authenticatePublish(db, context.request, app, context.ctx);
+  const auth = await authenticatePublish(db, context.request, app, "publish", context.ctx);
   if (!auth.ok) return json({ error: auth.message, code: auth.code }, auth.status);
 
   if (!isPresignConfigured(context.env)) {
@@ -218,6 +256,12 @@ async function handleCreateRelease(context: RouterContext, app: string): Promise
   }
 
   const body = await readJsonBody<CreateReleaseRequest>(context.request);
+  if (typeof body !== "object" || body === null) {
+    throw new RecordError("release metadata must be an object", {
+      status: 400,
+      code: "invalid_request",
+    });
+  }
   const version = validateVersion(body.version);
   const category = resolveCategory(body.category, "desktop");
   const channel = resolveChannel(body.channel);
@@ -228,18 +272,10 @@ async function handleCreateRelease(context: RouterContext, app: string): Promise
     version,
     category,
     channel,
-    notes: body.notes,
-    releaseNotesUrl: body.releaseNotesUrl,
-    tagName: body.tagName,
-    assets: assets.map((asset) => ({
-      fileName: asset.fileName,
-      objectKey: buildObjectKey(app, category, version, asset.fileName),
-      platform: asset.platform,
-      arch: asset.arch,
-      contentType: asset.contentType,
-      isPrimary: asset.isPrimary,
-      sha256: asset.sha256,
-    })),
+    notes: optionalText(body.notes, "notes"),
+    releaseNotesUrl: optionalText(body.releaseNotesUrl, "releaseNotesUrl"),
+    tagName: optionalText(body.tagName, "tagName"),
+    assets,
   });
 
   // 按与 upsert 相同的顺序生成签名地址（SDK 用 fileName 匹配，顺序无关）。
@@ -280,13 +316,13 @@ async function handleCompleteRelease(
       code: "invalid_request",
     });
 
-  const auth = await authenticatePublish(db, context.request, app, context.ctx);
+  const auth = await authenticatePublish(db, context.request, app, "publish", context.ctx);
   if (!auth.ok) return json({ error: auth.message, code: auth.code }, auth.status);
 
   const release = await completeRelease(db, bucket, app, releaseId);
 
   // 提交后立刻清边缘缓存，新版本对第一个访问者就可见，不必等 TTL。
-  const purged = await purgeEdgeCache(context.cache, defaultPurgeUrls(context.url.origin, app));
+  const purged = await purgePublishedApp(context, app);
 
   return json({
     release,
@@ -307,12 +343,16 @@ async function handleYankRelease(
       code: "invalid_request",
     });
 
-  const auth = await authenticatePublish(db, context.request, app, context.ctx);
+  const auth = await authenticatePublish(db, context.request, app, "publish", context.ctx);
   if (!auth.ok) return json({ error: auth.message, code: auth.code }, auth.status);
 
   const release = await yankRelease(db, app, releaseId);
-  await purgeEdgeCache(context.cache, defaultPurgeUrls(context.url.origin, app));
+  await purgeAppCaches(context.request, context.env, app);
   return json({ release });
+}
+
+async function purgePublishedApp(context: RouterContext, app: string): Promise<string[]> {
+  return purgeAppCacheUrls(context.request, context.env, app);
 }
 
 /** 管理端：注册应用 / 签发令牌 / 吊销令牌。 */
@@ -428,9 +468,9 @@ export async function handlePublishRoutes(context: RouterContext): Promise<Respo
           status: 503,
           code: "invalid_request",
         });
-      const auth = await authenticatePublish(db, request, app, context.ctx);
+      const auth = await authenticatePublish(db, request, app, "purge", context.ctx);
       if (!auth.ok) return json({ error: auth.message, code: auth.code }, auth.status);
-      const purged = await purgeEdgeCache(context.cache, defaultPurgeUrls(context.url.origin, app));
+      const purged = await purgePublishedApp(context, app);
       return json({ purged });
     }
 
@@ -460,7 +500,7 @@ export async function handlePublishRoutes(context: RouterContext): Promise<Respo
             status: 503,
             code: "invalid_request",
           });
-        const auth = await authenticatePublish(db, request, app, context.ctx);
+        const auth = await authenticatePublish(db, request, app, "read", context.ctx);
         if (!auth.ok) return json({ error: auth.message, code: auth.code }, auth.status);
         const release = await getRelease(db, app, releaseId);
         return release
