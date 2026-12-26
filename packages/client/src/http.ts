@@ -6,7 +6,7 @@
  * 直接抛出，让 CI 立刻失败，而不是重试三次后给出一个含糊的超时错误。
  */
 
-import type { PublishErrorResponse } from "@inkpoint/downloads-contract";
+import type { PublishErrorResponse } from "@jiaqili/downloads-contract";
 
 export class DownloadCenterError extends Error {
   readonly status: number;

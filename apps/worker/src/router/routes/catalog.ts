@@ -3,7 +3,7 @@ import {
   getMimeType,
   type ReleaseCategory,
   type ReleaseInfo,
-} from "@inkpoint/downloads-contract";
+} from "@jiaqili/downloads-contract";
 import {
   proxyGitHubAsset,
   serveFirstR2BucketObject,

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AppVersionManifest, ReleasesManifest } from "@inkpoint/downloads-contract";
+import type { AppVersionManifest, ReleasesManifest } from "@jiaqili/downloads-contract";
 import { handleRequest } from "../src/router.ts";
 import { defaultPurgeUrls } from "../src/router/purge.ts";
 import { registerApp } from "../src/records/apps.ts";

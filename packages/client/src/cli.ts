@@ -8,7 +8,7 @@
  */
 
 import { appendFile } from "node:fs/promises";
-import { routes, type ReleaseCategory, type ReleaseChannel } from "@inkpoint/downloads-contract";
+import { routes, type ReleaseCategory, type ReleaseChannel } from "@jiaqili/downloads-contract";
 import { createDownloadCenter, type PublishFile, type PublishProgressEvent } from "./index.ts";
 import { planPublish } from "./plan.ts";
 

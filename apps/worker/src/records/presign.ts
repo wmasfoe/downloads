@@ -10,7 +10,7 @@
  */
 
 import { AwsClient } from "aws4fetch";
-import type { ReleaseCategory, ReleaseChannel } from "@inkpoint/downloads-contract";
+import type { ReleaseCategory, ReleaseChannel } from "@jiaqili/downloads-contract";
 import type { Env } from "../types.ts";
 import { RecordError } from "./db.ts";
 

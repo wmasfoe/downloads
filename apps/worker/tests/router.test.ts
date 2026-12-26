@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { isArm64AssetName, isX64AssetName } from "@inkpoint/downloads-contract";
+import { isArm64AssetName, isX64AssetName } from "@jiaqili/downloads-contract";
 import { inferPlatformFromPath } from "../src/analytics.ts";
 import { matchDesktopAsset } from "../src/distribution/platform-assets.ts";
 import { buildReleasesManifest } from "../src/releases/manifest.ts";

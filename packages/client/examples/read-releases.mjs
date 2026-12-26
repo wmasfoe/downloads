@@ -1,4 +1,4 @@
-import { createDownloadCenterReader } from "@inkpoint/downloads-client/read";
+import { createDownloadCenterReader } from "@jiaqili/downloads/read";
 
 export async function loadDownloads(baseUrl, app) {
   const reader = createDownloadCenterReader({ baseUrl });

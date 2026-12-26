@@ -8,7 +8,7 @@
  * 这样某个应用的 CI 凭证泄漏时，影响面被限制在它自己的发布历史里。
  */
 
-import { TOKEN_PREFIX } from "@inkpoint/downloads-contract";
+import { TOKEN_PREFIX } from "@jiaqili/downloads-contract";
 import type { Env } from "../types.ts";
 import type { TokenRow } from "./db.ts";
 import { newId, RecordError } from "./db.ts";

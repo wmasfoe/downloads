@@ -16,7 +16,7 @@ import {
   type ReleaseChannel,
   type ReleasePlatform,
   type ReleaseRecord,
-} from "@inkpoint/downloads-contract";
+} from "@jiaqili/downloads-contract";
 import { DownloadCenterError, defaultRetryDelay, requestJson } from "./http.ts";
 import { planPublish } from "./plan.ts";
 import {
@@ -29,7 +29,7 @@ import { sha256File, uploadFile } from "./upload.ts";
 export { DownloadCenterError } from "./http.ts";
 export { sha256File } from "./upload.ts";
 
-// 契约类型从 SDK 再导出一次是刻意的：调用方只想 `npm i @inkpoint/downloads-client`，
+// 契约类型从 SDK 再导出一次是刻意的：调用方只想 `npm i @jiaqili/downloads`，
 // 不该被迫再引一个包才能给 `publish()` 的返回值标注类型。实现仍然只有契约包一份。
 export type {
   AppVersionManifest,
@@ -43,7 +43,7 @@ export type {
   ReleasePlatform,
   ReleaseRecord,
   ReleasesManifest,
-} from "@inkpoint/downloads-contract";
+} from "@jiaqili/downloads-contract";
 
 /** 一个待发布文件。`fileName` 默认取磁盘文件名（它同时决定最终 URL）。 */
 export interface PublishFile {

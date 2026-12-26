@@ -1,4 +1,4 @@
-import { classifyAssetFile, getMimeType, type ReleaseCategory } from "@inkpoint/downloads-contract";
+import { classifyAssetFile, getMimeType, type ReleaseCategory } from "@jiaqili/downloads-contract";
 import {
   proxyGitHubAsset,
   serveFirstR2BucketObject,

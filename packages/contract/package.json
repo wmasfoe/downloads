@@ -1,8 +1,16 @@
 {
-  "name": "@inkpoint/downloads-contract",
+  "name": "@jiaqili/downloads-contract",
   "version": "0.1.0",
   "license": "GPL-3.0-or-later",
   "description": "Shared types, platform rules and route builders for the Inkpoint download center.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wmasfoe/downloads.git",
+    "directory": "packages/contract"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "sideEffects": false,
   "files": [

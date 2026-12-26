@@ -15,7 +15,7 @@ import {
   routes,
   type ReleaseRecord,
   type ReleasesManifest,
-} from "@inkpoint/downloads-contract";
+} from "@jiaqili/downloads-contract";
 import { formatBytes } from "../shared/format-bytes.ts";
 import { compareStableChannelVersions, isStableVersion } from "../releases/semver.ts";
 

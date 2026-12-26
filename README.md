@@ -23,7 +23,8 @@ action.yml              The composite action itself
 ```
 
 `packages/contract` is the single source of truth for the HTTP contract. The Worker and the SDK both
-depend on it. Both packages live in this monorepo and are currently unpublished on npm.
+depend on it. `@jiaqili/downloads` and `@jiaqili/downloads-contract` both live in this monorepo and
+are currently unpublished on npm.
 
 ## Publishing a release
 
@@ -109,7 +110,7 @@ workflow. Keep the existing GitHub Release assets used by AppImage zsync.
 ### From Node
 
 ```ts
-import { createDownloadCenter } from "@inkpoint/downloads-client";
+import { createDownloadCenter } from "@jiaqili/downloads";
 
 const center = createDownloadCenter({
   baseUrl: "https://downloads.jiaqi.im",
@@ -151,12 +152,12 @@ Remove `--dry-run` to publish with the `DOWNLOAD_CENTER_TOKEN` environment varia
 
 ### From a website
 
-`@inkpoint/downloads-client/read` exposes the public version and history endpoints through Fetch.
+`@jiaqili/downloads/read` exposes the public version and history endpoints through Fetch.
 It has no Node runtime dependency and sends no credentials. The [read example](packages/client/examples/read-releases.mjs)
 loads both manifests using the same code as the Node client.
 
 ```js
-import { createDownloadCenterReader } from "@inkpoint/downloads-client/read";
+import { createDownloadCenterReader } from "@jiaqili/downloads/read";
 
 const reader = createDownloadCenterReader({ baseUrl: "https://downloads.jiaqi.im" });
 const [version, releases] = await Promise.all([
@@ -330,21 +331,41 @@ git push origin v1 --force
 Breaking changes to the action inputs get a new major (`v2`); keep `v1` available so existing
 workflows keep working.
 
-## Installing local npm tarballs
+## SDK npm release
 
-The Action executes the committed bundle directly. To try the unpublished SDK in another
-project, build and pack both packages from this checkout. `pnpm pack` resolves the client's
-workspace dependency to the contract package version for npm consumers.
+Both packages are prepared for public release at `0.1.0` and are currently unpublished. Build and
+pack with pnpm in this checkout so it resolves the SDK's workspace dependency to the contract
+version in the tarball.
 
 ```bash
+pnpm install --frozen-lockfile
 pnpm build:packages
 PACK_DIR="$(mktemp -d)"
-pnpm --filter @inkpoint/downloads-contract pack --out "$PACK_DIR/downloads-contract.tgz"
-pnpm --filter @inkpoint/downloads-client pack --out "$PACK_DIR/downloads-client.tgz"
+pnpm --filter @jiaqili/downloads-contract pack --out "$PACK_DIR/downloads-contract.tgz"
+pnpm --filter @jiaqili/downloads pack --out "$PACK_DIR/downloads.tgz"
 
-# Run in the consumer project, in the same shell.
-npm install "$PACK_DIR/downloads-contract.tgz" "$PACK_DIR/downloads-client.tgz"
+# Install in a fresh project outside the workspace.
+mkdir "$PACK_DIR/consumer"
+(
+  cd "$PACK_DIR/consumer" && npm init --yes &&
+    npm install --offline --ignore-scripts --no-audit --no-fund \
+      "$PACK_DIR/downloads-contract.tgz" "$PACK_DIR/downloads.tgz"
+)
+
+npm publish "$PACK_DIR/downloads-contract.tgz" --dry-run --offline --ignore-scripts
+npm publish "$PACK_DIR/downloads.tgz" --dry-run --offline --ignore-scripts
 ```
+
+For an approved public release, publish the same tarballs in order. Wait until `npm view` reports
+`0.1.0` before publishing the SDK.
+
+```bash
+npm publish "$PACK_DIR/downloads-contract.tgz" --registry https://registry.npmjs.org
+npm view @jiaqili/downloads-contract@0.1.0 version --registry https://registry.npmjs.org
+npm publish "$PACK_DIR/downloads.tgz" --registry https://registry.npmjs.org
+```
+
+Once both are public, consumers can install the SDK with `npm install @jiaqili/downloads`.
 
 ## License
 

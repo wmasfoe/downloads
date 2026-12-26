@@ -1,8 +1,16 @@
 {
-  "name": "@inkpoint/downloads-client",
+  "name": "@jiaqili/downloads",
   "version": "0.1.0",
   "license": "GPL-3.0-or-later",
   "description": "Read download center manifests and publish releases from Node or CI.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wmasfoe/downloads.git",
+    "directory": "packages/client"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "sideEffects": false,
   "files": [
@@ -29,7 +37,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@inkpoint/downloads-contract": "workspace:*"
+    "@jiaqili/downloads-contract": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "catalog:",
