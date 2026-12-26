@@ -56,6 +56,10 @@ class FakeStatement {
   }
 
   async run(): Promise<RunResult> {
+    return this.runSync();
+  }
+
+  runSync(): RunResult {
     const result = this.db.prepare(this.sql).run(...this.params);
     return { success: true, meta: { changes: Number(result.changes) } };
   }
@@ -69,9 +73,15 @@ class FakeD1 {
   }
 
   async batch(statements: FakeStatement[]): Promise<RunResult[]> {
-    const results: RunResult[] = [];
-    for (const statement of statements) results.push(await statement.run());
-    return results;
+    this.db.exec("BEGIN");
+    try {
+      const results = statements.map((statement) => statement.runSync());
+      this.db.exec("COMMIT");
+      return results;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   /** 直接执行 SQL，供测试预置数据或断言。 */

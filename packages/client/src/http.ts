@@ -1,6 +1,6 @@
 /**
  * @file http.ts
- * @description 发布 API 的 HTTP 封装：统一错误类型、带退避的重试与重定向安全。
+ * @description 下载中心 JSON API 共用的错误类型与退避重试。
  *
  * 重试只针对「可能自愈」的失败：网络异常、429 与 5xx。4xx（签名无效、版本冲突）
  * 直接抛出，让 CI 立刻失败，而不是重试三次后给出一个含糊的超时错误。
@@ -44,7 +44,7 @@ export interface JsonRequestOptions {
   baseUrl: string;
   path: string;
   method: string;
-  token?: string;
+  init?: RequestInit;
   body?: unknown;
   retries: number;
   fetchImpl: typeof globalThis.fetch;
@@ -53,16 +53,17 @@ export interface JsonRequestOptions {
 
 /** 发送 JSON 请求并按需重试，响应体解析失败时抛出带状态码的错误。 */
 export async function requestJson<T>(options: JsonRequestOptions): Promise<T> {
-  const { baseUrl, path, method, token, body, retries, fetchImpl, retryDelayMs } = options;
+  const { baseUrl, path, method, init, body, retries, fetchImpl, retryDelayMs } = options;
   const url = joinUrl(baseUrl, path);
+  const headers = new Headers(init?.headers);
+  headers.set("Accept", "application/json");
+  if (body !== undefined) headers.set("Content-Type", "application/json");
 
   for (let attempt = 0; ; attempt++) {
     try {
-      const headers: Record<string, string> = { Accept: "application/json" };
-      if (body !== undefined) headers["Content-Type"] = "application/json";
-      if (token) headers.Authorization = `Bearer ${token}`;
-
       const response = await fetchImpl(url, {
+        ...init,
+        credentials: "omit",
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),

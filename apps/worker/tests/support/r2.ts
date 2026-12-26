@@ -13,6 +13,7 @@ export interface FakeR2Object {
   key: string;
   bytes: Uint8Array;
   size: number;
+  httpEtag: string;
   checksums?: { sha256: ArrayBuffer };
 }
 
@@ -20,7 +21,10 @@ export interface FakeR2 {
   objects: Map<string, FakeR2Object>;
   put(key: string, body: string | Uint8Array): Promise<void>;
   head(key: string): Promise<FakeR2Object | null>;
-  get(key: string): Promise<FakeR2ObjectBody | null>;
+  get(
+    key: string,
+    options?: { range?: { offset: number; length: number } },
+  ): Promise<FakeR2ObjectBody | null>;
 }
 
 /** 把 hex 字符串转成 R2 风格的 ArrayBuffer checksum。 */
@@ -42,7 +46,6 @@ function streamOf(bytes: Uint8Array): ReadableStream {
 }
 
 interface FakeR2ObjectBody extends FakeR2Object {
-  httpEtag: string;
   body: ReadableStream;
   writeHttpMetadata(headers: Headers): void;
   arrayBuffer(): Promise<ArrayBuffer>;
@@ -52,7 +55,6 @@ interface FakeR2ObjectBody extends FakeR2Object {
 function toObjectBody(object: FakeR2Object): FakeR2ObjectBody {
   return {
     ...object,
-    httpEtag: `"${object.size.toString(16)}"`,
     get body() {
       return streamOf(object.bytes);
     },
@@ -78,14 +80,25 @@ export function createFakeR2(): FakeR2 & R2Bucket {
     objects,
     async put(key, body) {
       const bytes = typeof body === "string" ? new TextEncoder().encode(body) : body;
-      objects.set(key, { key, bytes, size: bytes.byteLength });
+      objects.set(key, {
+        key,
+        bytes,
+        size: bytes.byteLength,
+        httpEtag: `"${bytes.byteLength.toString(16)}"`,
+      });
     },
     async head(key) {
       return objects.get(key) ?? null;
     },
-    async get(key) {
+    async get(key, options) {
       const object = objects.get(key);
-      return object ? toObjectBody(object) : null;
+      if (!object) return null;
+      const range = options?.range;
+      return toObjectBody(
+        range
+          ? { ...object, bytes: object.bytes.subarray(range.offset, range.offset + range.length) }
+          : object,
+      );
     },
   };
 

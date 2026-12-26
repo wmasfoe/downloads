@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 /**
  * @file cli.ts
  * @description `downloads-publish` 命令行入口：CI 与本地发版都用它，GitHub Action 是同一条命令的包装。
@@ -7,25 +8,25 @@
  */
 
 import { appendFile } from "node:fs/promises";
-import { basename } from "node:path";
-import { classifyAssetFile } from "@inkpoint/downloads-contract";
+import { routes, type ReleaseCategory, type ReleaseChannel } from "@inkpoint/downloads-contract";
 import { createDownloadCenter, type PublishFile, type PublishProgressEvent } from "./index.ts";
+import { planPublish } from "./plan.ts";
 
 const USAGE = `downloads-publish — publish a release to the download center
 
 Usage:
-  downloads-publish --app <app> --version <version> --file <path> [--file <path>...] [options]
+  downloads-publish --app <app> --version <version> --file <path>... [options]
 
 Required:
   --app <name>              Application id, e.g. inkpoint
   --version <semver>        Version being published, e.g. 0.21.2
-  --file <path>             File to publish (repeatable; shell globs are fine)
+  --file <path>...          Files to publish (repeatable; accepts shell-expanded globs)
 
 Options:
   --file-path <path>        Alias of --file (matches the action input name)
   --url <baseUrl>           Download center base URL (env DOWNLOAD_CENTER_URL)
   --token <token>           Publish token (env DOWNLOAD_CENTER_TOKEN)
-  --category <name>         desktop | android | ios (default: inferred per file)
+  --category <name>         desktop | android | ios (inferred for the batch; default desktop)
   --channel <name>          stable | beta (default: stable)
   --notes <text>            Release notes (markdown)
   --notes-file <path>       Read release notes from a file
@@ -77,6 +78,9 @@ export function parseArgs(argv: string[]): Args {
       case "--file":
       case "--file-path":
         args.files.push(next());
+        while (argv[i + 1] !== undefined && !argv[i + 1].startsWith("-")) {
+          args.files.push(next());
+        }
         break;
       case "--url":
         args.url = next();
@@ -104,7 +108,7 @@ export function parseArgs(argv: string[]): Args {
         break;
       case "--concurrency": {
         const parsed = Number(next());
-        if (!Number.isFinite(parsed) || parsed < 1) {
+        if (!Number.isInteger(parsed) || parsed < 1) {
           throw new Error("--concurrency must be a positive integer");
         }
         args.concurrency = parsed;
@@ -175,15 +179,20 @@ async function main(): Promise<void> {
   const notes = await readNotes(args);
 
   const files: PublishFile[] = args.files.map((filePath) => ({ path: filePath }));
+  const selection = {
+    files,
+    category: args.category as ReleaseCategory | undefined,
+    channel: args.channel as ReleaseChannel | undefined,
+    concurrency: args.concurrency,
+  };
 
   if (args.dryRun) {
+    const plan = await planPublish(selection);
     process.stdout.write(`dry run: ${app}@${version} → ${url}\n`);
-    for (const file of files) {
-      const fileName = basename(file.path);
-      const classification = classifyAssetFile(fileName);
-      process.stdout.write(
-        `  ${fileName} → ${app}/${args.category ?? classification.category}/${version}/${fileName} (${classification.platformLabel})\n`,
-      );
+    for (const { asset, label } of plan.files) {
+      const { fileName } = asset;
+      const path = routes.asset(app, plan.category, version, fileName);
+      process.stdout.write(`  ${fileName} → ${path} (${label})\n`);
     }
     return;
   }
@@ -192,15 +201,12 @@ async function main(): Promise<void> {
 
   const center = createDownloadCenter({ baseUrl: url, token });
   const result = await center.publish({
+    ...selection,
     app,
     version,
-    files,
-    category: args.category as "desktop" | "android" | "ios" | undefined,
-    channel: args.channel as "stable" | "beta" | undefined,
     notes,
     releaseNotesUrl: args.releaseNotesUrl,
     tagName: args.tag,
-    concurrency: args.concurrency,
     onProgress: (event) => {
       const line = formatEvent(event);
       if (line) process.stdout.write(`${line}\n`);

@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createDownloadCenter, DownloadCenterError } from "../src/index.ts";
 import { sha256File } from "../src/upload.ts";
 
@@ -90,6 +90,22 @@ describe("sha256File", () => {
 });
 
 describe("publish", () => {
+  it("returns the yanked record from the Worker's response", async () => {
+    const release = { id: "rel_1.gen_1", app: "inkpoint", version: "0.21.2", status: "yanked" };
+    const fetchImpl = vi.fn(async () => Response.json({ release }));
+    const center = createDownloadCenter({
+      baseUrl: "https://dl.test",
+      token: "dct_test",
+      fetch: fetchImpl,
+    });
+
+    expect(await center.yankRelease("inkpoint", release.id)).toEqual(release);
+    expect(fetchImpl).toHaveBeenCalledWith(
+      `https://dl.test/api/publish/inkpoint/releases/${release.id}`,
+      expect.objectContaining({ method: "DELETE" }),
+    );
+  });
+
   it("registers, uploads and completes in one call", async () => {
     const { fetchImpl, calls } = createFakeFetch({});
     const center = createDownloadCenter({

@@ -1,600 +1,417 @@
-/**
- * @file manifest.ts
- * @description 全量历史版本清单构建：R2 releases.json → GitHub → 内置 fallback，
- * 叠加 version.json 的桌面/Android/iOS 元数据与移动端历史（自 router.ts 整体平移，行为不变）。
- */
-
-import type {
-  AppVersionManifest,
-  ReleaseAssetInfo,
-  ReleaseInfo,
-  ReleasesManifest,
+import {
+  classifyAssetFile,
+  desktopLatestSlug,
+  routes,
+  type AppVersionManifest,
+  type PlatformAssetInfo,
+  type ReleaseAssetInfo,
+  type ReleaseCategory,
+  type ReleaseInfo,
+  type ReleaseRecord,
+  type ReleasesManifest,
 } from "@inkpoint/downloads-contract";
-import { isArm64AssetName } from "@inkpoint/downloads-contract";
-import type { Env } from "../types.ts";
 import { fetchAllGitHubReleases } from "../distribution/github-releases.ts";
-import { getDb } from "../records/apps.ts";
-import { buildManifestFromRecords } from "../records/manifest.ts";
-import { listPublishedReleases } from "../records/releases.ts";
-import { compareSemver } from "./semver.ts";
+import { getDb, LEGACY_APP_ID } from "../records/apps.ts";
+import {
+  buildVersionManifestFromRecords,
+  newestStableRelease,
+  RELEASE_CATEGORIES,
+  summarizeReleases,
+  toReleaseInfo,
+} from "../records/manifest.ts";
+import { listAppReleases } from "../records/releases.ts";
+import { rewriteDistributionUrl } from "../router/purge.ts";
 import { formatBytes } from "../shared/format-bytes.ts";
-import { PUBLISHED_ANDROID_VERSION } from "../router/config.ts";
+import type { Env } from "../types.ts";
 import fallbackManifest from "../fallback-releases.json";
+import { isStableVersion } from "./semver.ts";
 
-/** 内置清单里最新的桌面版本；R2 与 GitHub 都不可用时用它兜底。 */
-function latestFallbackDesktopVersion(): string {
-  const fallback = fallbackManifest as unknown as ReleasesManifest;
+const VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const SNAPSHOT = fallbackManifest as ReleasesManifest;
+
+export function legacyVersion(value: string): string | undefined {
+  const version = value.replace(/^(?:(?:desktop|android|mobile|ios-ipa)-)?v/i, "");
+  return VERSION.test(version) ? version : undefined;
+}
+
+function releaseKey(category: string | undefined, version: string): string {
+  return `${category}/${version}`;
+}
+
+async function readStoredJson<T>(env: Env, key: string): Promise<T | undefined> {
+  const object = await env.RELEASE_BUCKET?.get(key);
+  if (!object) return undefined;
+  return JSON.parse(await object.text()) as T;
+}
+
+export async function readLegacyVersion(env: Env): Promise<AppVersionManifest | undefined> {
+  const manifest = await readStoredJson<AppVersionManifest>(env, `${LEGACY_APP_ID}/version.json`);
+  return manifest && (!manifest.app || manifest.app === LEGACY_APP_ID) ? manifest : undefined;
+}
+
+function legacyAsset(
+  origin: string,
+  category: ReleaseCategory,
+  version: string,
+  fileName: string,
+  sizeBytes: number,
+  isR2Cached: boolean,
+): ReleaseAssetInfo {
+  const { platform, platformLabel } = classifyAssetFile(fileName);
+  return {
+    platform,
+    platformLabel,
+    fileName,
+    downloadUrl: origin + routes.asset(LEGACY_APP_ID, category, version, fileName),
+    sizeBytes,
+    formattedSize: formatBytes(sizeBytes),
+    isR2Cached,
+  };
+}
+
+function legacyTag(category: ReleaseCategory, version: string): string {
+  if (category === "desktop") return `v${version}`;
+  return `${category === "ios" ? "ios-ipa" : "android"}-v${version}`;
+}
+
+function categoryFromTag(tag: string): ReleaseCategory | undefined {
+  if (/^(android|mobile)-v/i.test(tag)) return "android";
+  if (/^ios-ipa-v/i.test(tag)) return "ios";
+  if (/^(desktop-)?v/i.test(tag)) return "desktop";
+  return undefined;
+}
+
+function mergeAssets(
+  preferred: ReleaseAssetInfo[],
+  additional: ReleaseAssetInfo[],
+): ReleaseAssetInfo[] {
+  const byName = new Map(preferred.map((asset) => [asset.fileName, asset]));
+  for (const asset of additional) {
+    if (!byName.has(asset.fileName)) byName.set(asset.fileName, asset);
+  }
+  return [...byName.values()];
+}
+
+export function isLegacyLatestEligible(release: ReleaseInfo): boolean {
+  // Inkpoint's old mobile channels label their artifacts Beta or unsigned.
+  // Their fixed historical links select by the numeric version without changing those labels.
   return (
-    fallback.latestDesktopVersion ??
-    fallback.releases.find((r) => r.category === "desktop")?.version ??
-    ""
+    isStableVersion(release.version) && (!release.isPrerelease || release.category !== "desktop")
   );
 }
 
-/**
- * 汇总构建全量历史版本清单。
- *
- * 顺序即优先级：**发布记录 → 历史链路**。记录库里没有任何已发布版本时（典型场景：
- * 还没接入发布 API 的应用，或本 Worker 尚未迁移），退回到「R2 releases.json →
- * GitHub API → 内置快照」这条为单仓库单应用设计的旧链路。
- */
+export async function loadLegacyReleases(
+  githubRepo: string,
+  env: Env,
+  origin: string,
+  versionManifest: AppVersionManifest | undefined,
+): Promise<ReleaseInfo[]> {
+  const releases = new Map<string, ReleaseInfo>();
+  const stored = await readStoredJson<ReleasesManifest>(env, `${LEGACY_APP_ID}/releases.json`);
+
+  function add(entry: ReleaseInfo, preferEntry = false): void {
+    const category =
+      entry.category && entry.category !== "all" ? entry.category : categoryFromTag(entry.tagName);
+    const version = legacyVersion(entry.version);
+    if (!category || !version || !RELEASE_CATEGORIES.includes(category)) return;
+    const key = releaseKey(category, version);
+    const previous = releases.get(key);
+    const assets = (entry.assets ?? []).map((asset) => ({
+      ...asset,
+      downloadUrl: rewriteDistributionUrl(asset.downloadUrl, origin),
+    }));
+    if (!previous || preferEntry) {
+      releases.set(key, {
+        ...entry,
+        category,
+        version,
+        assets: mergeAssets(assets, previous?.assets ?? []),
+      });
+    } else {
+      previous.assets = mergeAssets(previous.assets, assets);
+    }
+  }
+
+  if (stored && (!stored.app || stored.app === LEGACY_APP_ID) && Array.isArray(stored.releases)) {
+    for (const release of stored.releases) add(release);
+  }
+  if (!releases.size) {
+    const upstream = await fetchAllGitHubReleases(githubRepo, env);
+    for (const raw of upstream) {
+      const category = categoryFromTag(raw.tag_name);
+      const version = legacyVersion(raw.tag_name);
+      if (!category || !version) continue;
+      add({
+        version,
+        category,
+        tagName: raw.tag_name,
+        publishedAt: raw.published_at ?? "",
+        isLatest: false,
+        isPrerelease: Boolean(raw.prerelease),
+        releaseNotesUrl:
+          raw.html_url ||
+          `https://github.com/${githubRepo}/releases/tag/${encodeURIComponent(raw.tag_name)}`,
+        assets: (raw.assets ?? []).map((asset) =>
+          legacyAsset(origin, category, version, asset.name, asset.size, false),
+        ),
+      });
+    }
+  }
+
+  const hasLegacyDesktop = [...releases.values()].some((release) => release.category === "desktop");
+  for (const release of SNAPSHOT.releases) {
+    if (!hasLegacyDesktop || release.category === "android") add(release);
+  }
+
+  for (const category of RELEASE_CATEGORIES) {
+    const section = versionManifest?.[category];
+    const version = section && legacyVersion(section.version);
+    if (!version) continue;
+    const tagName = legacyTag(category, version);
+    const assets =
+      category === "desktop"
+        ? Object.values(versionManifest?.desktop?.assets ?? {})
+        : [category === "android" ? versionManifest?.android?.apk : versionManifest?.ios?.ipa];
+    add(
+      {
+        version,
+        category,
+        tagName,
+        publishedAt: versionManifest?.updatedAt ?? "",
+        isLatest: false,
+        isPrerelease: category !== "desktop",
+        releaseNotesUrl:
+          section.releaseNotesUrl ?? `https://github.com/${githubRepo}/releases/tag/${tagName}`,
+        assets: assets.flatMap((asset) =>
+          asset?.fileName
+            ? [legacyAsset(origin, category, version, asset.fileName, asset.sizeBytes ?? 0, true)]
+            : [],
+        ),
+      },
+      true,
+    );
+  }
+
+  const bucket = env.RELEASE_BUCKET;
+  if (typeof bucket?.list === "function") {
+    for (const category of ["android", "ios"] as const) {
+      const prefix = `${LEGACY_APP_ID}/${category}/`;
+      let cursor: string | undefined;
+      do {
+        const page = await bucket.list({ prefix, cursor });
+        for (const object of page.objects) {
+          const [version, fileName, extra] = object.key.slice(prefix.length).split("/");
+          if (
+            !object.key.startsWith(prefix) ||
+            extra !== undefined ||
+            !legacyVersion(version) ||
+            !fileName ||
+            fileName.includes("unaligned") ||
+            classifyAssetFile(fileName).platform !== category
+          )
+            continue;
+          const tagName = legacyTag(category, version);
+          add({
+            version,
+            category,
+            tagName,
+            publishedAt: object.uploaded?.toISOString() ?? "",
+            isLatest: false,
+            isPrerelease: true,
+            releaseNotesUrl: `https://github.com/${githubRepo}/releases/tag/${tagName}`,
+            assets: [legacyAsset(origin, category, version, fileName, object.size, true)],
+          });
+        }
+        cursor = page.truncated ? page.cursor : undefined;
+      } while (cursor);
+    }
+  }
+  return [...releases.values()];
+}
+
+async function readCatalogRecords(app: string, env: Env): Promise<ReleaseRecord[]> {
+  const db = getDb(env);
+  return db ? listAppReleases(db, app) : [];
+}
+
+async function buildCatalog(
+  app: string,
+  githubRepo: string,
+  env: Env,
+  origin: string,
+  records: ReleaseRecord[],
+  legacy: AppVersionManifest | undefined,
+) {
+  const claimed = new Map<string, (typeof records)[number]>();
+  for (const record of records) {
+    const key = releaseKey(record.category, record.version);
+    if (!claimed.has(key) || record.channel === "stable") claimed.set(key, record);
+  }
+  const releases = new Map<string, ReleaseInfo>();
+  for (const [key, record] of claimed) {
+    if (record.status === "published") releases.set(key, toReleaseInfo(record, origin));
+  }
+  const authoritative = new Set(
+    records
+      .filter(
+        (record) =>
+          record.channel === "stable" && (record.status === "published" || record.publishedAt),
+      )
+      .map((record) => record.category),
+  );
+  if (app === LEGACY_APP_ID) {
+    for (const release of await loadLegacyReleases(githubRepo, env, origin, legacy)) {
+      const key = releaseKey(release.category, release.version);
+      if (!claimed.has(key)) releases.set(key, release);
+    }
+  }
+  const activeRecords = [...claimed.values()];
+  const currentByCategory = new Map(
+    RELEASE_CATEGORIES.map((category) => [
+      category,
+      newestStableRelease(activeRecords, category)?.version,
+    ]),
+  );
+  const preferredLegacy = new Map(
+    RELEASE_CATEGORIES.map((category) => {
+      const metadata = legacy?.[category];
+      const version = metadata && legacyVersion(metadata.version);
+      return [
+        category,
+        version && !claimed.has(releaseKey(category, version)) && isStableVersion(version)
+          ? version
+          : undefined,
+      ];
+    }),
+  );
+  const manifest = summarizeReleases(app, [...releases.values()], (release) => {
+    const category = release.category as ReleaseCategory;
+    if (authoritative.has(category)) return currentByCategory.get(category) === release.version;
+    const preferred = preferredLegacy.get(category);
+    return (
+      isLegacyLatestEligible(release) &&
+      (!preferred || preferred === release.version) &&
+      !claimed.has(releaseKey(category, release.version))
+    );
+  });
+  for (const category of RELEASE_CATEGORIES) {
+    const summary = manifest.latestReleases?.[category];
+    if (!summary || claimed.has(releaseKey(category, summary.version))) continue;
+    summary.downloadUrl =
+      category === "desktop"
+        ? `${origin}/${app}/${encodeURIComponent(summary.version)}/`
+        : origin + (category === "android" ? routes.androidLatest(app) : routes.iosLatest(app));
+    if (category === "ios") summary.platformLabel = "iOS · 未签名 IPA（自签安装）";
+  }
+  return manifest;
+}
+
 export async function buildReleasesManifest(
   app: string,
   githubRepo: string,
   env: Env,
-  baseUrl: string,
+  origin: string,
 ): Promise<ReleasesManifest> {
-  const db = getDb(env);
-  if (db) {
-    try {
-      const records = await listPublishedReleases(db, app);
-      const manifest = await buildManifestFromRecords(app, records, baseUrl);
-      if (manifest) return manifest;
-    } catch {
-      // 记录库暂时不可用（迁移未跑、绑定缺失）：继续走历史链路，页面不能因此变空。
-    }
-  }
-
-  return buildLegacyReleasesManifest(app, githubRepo, env, baseUrl);
+  const records = await readCatalogRecords(app, env);
+  const legacy = app === LEGACY_APP_ID ? await readLegacyVersion(env) : undefined;
+  return buildCatalog(app, githubRepo, env, origin, records, legacy);
 }
 
-/**
- * 历史链路：R2 releases.json → GitHub Release → 内置快照。
- *
- * 保留它是为了存量版本（0.21.x 及更早）与尚未接入发布 API 的应用，
- * 新版本一律由发布记录驱动，不要再往这条链路里加启发式规则。
- */
-async function buildLegacyReleasesManifest(
+type DesktopAssets = NonNullable<AppVersionManifest["desktop"]>["assets"];
+const DESKTOP_SLOTS = new Map<string, keyof DesktopAssets>([
+  ["macos", "macos_arm64"],
+  ["macos-x64", "macos_x64"],
+  ["windows", "windows_x64"],
+  ["windows-arm64", "windows_arm64"],
+  ["linux", "linux_appimage"],
+  ["linux-arm64", "linux_appimage_arm64"],
+  ["linux-deb", "linux_deb"],
+  ["linux-deb-arm64", "linux_deb_arm64"],
+]);
+
+function inferLegacyDesktopAssets(release: ReleaseInfo): DesktopAssets {
+  const assets: DesktopAssets = {};
+  for (const asset of release.assets) {
+    const { platform, arch } = classifyAssetFile(asset.fileName);
+    const slug = desktopLatestSlug(platform, arch);
+    const slot = slug && DESKTOP_SLOTS.get(slug);
+    if (slot && !assets[slot]) {
+      assets[slot] = { ...legacyPlatformAsset(release, asset), downloadUrl: asset.downloadUrl };
+    }
+  }
+  return assets;
+}
+
+function legacyPlatformAsset(release: ReleaseInfo, asset: ReleaseAssetInfo): PlatformAssetInfo {
+  return {
+    version: release.version,
+    fileName: asset.fileName,
+    sizeBytes: asset.sizeBytes,
+    downloadUrl: asset.downloadUrl,
+  };
+}
+
+export async function buildVersionManifest(
   app: string,
   githubRepo: string,
   env: Env,
-  baseUrl: string,
-): Promise<ReleasesManifest> {
-  let releases: ReleaseInfo[] = [];
-
-  // 1. 如果 R2 中保存了预构建的 releases.json，优先直接读取
-  if (env.RELEASE_BUCKET) {
-    const r2Obj = await env.RELEASE_BUCKET.get(`${app}/releases.json`);
-    if (r2Obj) {
-      try {
-        const text = await r2Obj.text();
-        const parsed = JSON.parse(text) as ReleasesManifest;
-        if (Array.isArray(parsed.releases) && parsed.releases.length > 0) {
-          releases = parsed.releases;
-        }
-      } catch {
-        // 解析失败则继续动态构建
-      }
-    }
-  }
-
-  // 2. 如果 R2 未命中，尝试从 GitHub 拉取全量 releases
-  if (releases.length === 0) {
-    const rawReleases = await fetchAllGitHubReleases(githubRepo, env);
-    for (const raw of rawReleases) {
-      const tagName = raw.tag_name || "";
-      const isAndroidTag = tagName.startsWith("android-v") || tagName.startsWith("mobile-v");
-      const isDesktopTag = tagName.startsWith("desktop-v") || /^v\d/.test(tagName);
-
-      const assets: ReleaseAssetInfo[] = [];
-
-      for (const asset of raw.assets || []) {
-        const name = asset.name;
-        const lower = name.toLowerCase();
-
-        let platform: ReleaseAssetInfo["platform"] = "other";
-        let platformLabel = "其他附件";
-
-        if (lower.endsWith(".dmg")) {
-          if (lower.includes("x64") || lower.includes("x86_64") || lower.includes("intel")) {
-            platform = "macos-x64";
-            platformLabel = "macOS (Intel) · DMG";
-          } else {
-            platform = "macos-arm64";
-            platformLabel = "macOS (Apple Silicon) · DMG";
-          }
-        } else if (lower.endsWith(".exe")) {
-          if (lower.includes("arm64")) {
-            platform = "windows-arm64";
-            platformLabel = "Windows (ARM64) · Setup";
-          } else {
-            platform = "windows-x64";
-            platformLabel = "Windows (x64) · Setup";
-          }
-        } else if (lower.endsWith(".appimage")) {
-          platform = "linux-appimage";
-          platformLabel = isArm64AssetName(lower)
-            ? "Linux (ARM64) · AppImage"
-            : "Linux (x86_64) · AppImage";
-        } else if (lower.endsWith(".deb")) {
-          platform = "linux-deb";
-          platformLabel = isArm64AssetName(lower) ? "Linux (ARM64) · DEB" : "Linux (x86_64) · DEB";
-        } else if (lower.endsWith(".apk")) {
-          platform = "android";
-          platformLabel = "Android · APK";
-        } else if (lower.endsWith(".tar.gz") || lower.endsWith(".sig")) {
-          platform = "updater";
-          platformLabel = lower.endsWith(".sig") ? "Tauri 签名文件" : "Tauri 自动更新包";
-        }
-
-        const rawVersionForAsset = tagName
-          .replace(/^(?:desktop-)?v/i, "")
-          .replace(/^(?:android|mobile)-v?/i, "");
-        const downloadUrl = `${baseUrl}/${app}/${rawVersionForAsset}/${encodeURIComponent(name)}`;
-
-        assets.push({
-          platform,
-          platformLabel,
-          fileName: name,
-          downloadUrl,
-          sizeBytes: asset.size,
-          formattedSize: formatBytes(asset.size),
-          // 0.10.2 是唯一手动上传过 R2 的历史版本，之后的版本都走 GitHub 代理，所以只对它打标。
-          isR2Cached: rawVersionForAsset === "0.10.2",
-        });
-      }
-
-      const hasAndroid = assets.some((a) => a.platform === "android");
-      const hasDesktop = assets.some(
-        (a) =>
-          a.platform.includes("macos") ||
-          a.platform.includes("windows") ||
-          a.platform.includes("linux"),
-      );
-
-      const isAndroidRelease = isAndroidTag || (hasAndroid && !hasDesktop);
-      const isDesktopRelease = !isAndroidRelease && (isDesktopTag || hasDesktop);
-
-      // 仅保留桌面客户端与 Android 移动端发行版本，过滤 utools-v*、web-v* 或未知仓库 tag
-      if (!isAndroidRelease && !isDesktopRelease) {
-        continue;
-      }
-
-      const category: ReleaseInfo["category"] = isAndroidRelease ? "android" : "desktop";
-      const version = isAndroidRelease
-        ? tagName.replace(/^(?:android|mobile)-v?/i, "")
-        : tagName.replace(/^(?:desktop-)?v/i, "");
-
-      releases.push({
-        version,
-        tagName: raw.tag_name,
-        publishedAt: raw.published_at || new Date().toISOString(),
-        isLatest: false,
-        isPrerelease: Boolean(raw.prerelease),
-        category,
-        releaseNotesUrl:
-          raw.html_url || `https://github.com/${githubRepo}/releases/tag/${raw.tag_name}`,
-        assets,
-      });
-    }
-
-    let seenDesktop = false;
-    for (const r of releases) {
-      if (r.category === "desktop") {
-        r.isLatest = !seenDesktop;
-        seenDesktop = true;
-      }
-    }
-  }
-
-  // 3. 如果 GitHub API 失败或被限流，使用内置全量历史版本清单作为底座
-  if (releases.length === 0) {
-    const fallback = fallbackManifest as unknown as ReleasesManifest;
-    if (fallback && Array.isArray(fallback.releases) && fallback.releases.length > 0) {
-      releases = fallback.releases.map((rel) => ({
-        ...rel,
-        assets: (rel.assets || []).map((a) => ({
-          ...a,
-          isR2Cached: a.isR2Cached ?? rel.version === "0.10.2",
-        })),
-      }));
-    }
-  }
-
-  // 3. 动态补全移动端（Android）最新发布条目，解决跨端版本号不一致导致翻找历史记录的问题
-  // iOS 未签名 IPA 通道：默认无版本，只有 version.json 里出现 ios 节点才对外展示
-  let iosVersion = "";
-  let iosFileName = "";
-  let iosSizeBytes = 4300000;
-  let iosPublishedAt = "";
-  let androidVersion: string = PUBLISHED_ANDROID_VERSION;
-  let androidFileName = `Inkpoint_${androidVersion}.apk`;
-  let androidSizeBytes = 45000000;
-  let androidPublishedAt = "2026-10-07T12:57:53Z";
-
-  // 兜底取内置清单里最新的桌面版本，而不是另写一个会过期的常量。
-  let desktopVersion = latestFallbackDesktopVersion();
-  let desktopAssets: ReleaseAssetInfo[] = [];
-
-  if (env.RELEASE_BUCKET) {
-    const versionJsonObj = await env.RELEASE_BUCKET.get(`${app}/version.json`);
-    if (versionJsonObj) {
-      try {
-        const vData = JSON.parse(await versionJsonObj.text()) as AppVersionManifest;
-        if (vData.desktop?.version) {
-          desktopVersion = vData.desktop.version;
-          const dAssets = vData.desktop.assets;
-          if (dAssets) {
-            const list: ReleaseAssetInfo[] = [];
-            if (dAssets.macos_arm64) {
-              list.push({
-                platform: "macos-arm64",
-                platformLabel: "macOS (Apple Silicon) · DMG",
-                fileName: dAssets.macos_arm64.fileName,
-                downloadUrl: `${baseUrl}/${app}/desktop/macos/latest`,
-                sizeBytes: dAssets.macos_arm64.sizeBytes || 0,
-                formattedSize: formatBytes(dAssets.macos_arm64.sizeBytes || 0),
-                isR2Cached: true,
-              });
-            }
-            if (dAssets.windows_x64) {
-              list.push({
-                platform: "windows-x64",
-                platformLabel: "Windows (x64) · Setup",
-                fileName: dAssets.windows_x64.fileName,
-                downloadUrl: `${baseUrl}/${app}/desktop/windows/latest`,
-                sizeBytes: dAssets.windows_x64.sizeBytes || 0,
-                formattedSize: formatBytes(dAssets.windows_x64.sizeBytes || 0),
-                isR2Cached: true,
-              });
-            }
-            if (dAssets.linux_appimage) {
-              list.push({
-                platform: "linux-appimage",
-                platformLabel: "Linux (x86_64) · AppImage",
-                fileName: dAssets.linux_appimage.fileName,
-                downloadUrl: `${baseUrl}/${app}/desktop/linux/latest`,
-                sizeBytes: dAssets.linux_appimage.sizeBytes || 0,
-                formattedSize: formatBytes(dAssets.linux_appimage.sizeBytes || 0),
-                isR2Cached: true,
-              });
-            }
-            if (dAssets.linux_appimage_arm64) {
-              list.push({
-                platform: "linux-appimage",
-                platformLabel: "Linux (ARM64) · AppImage",
-                fileName: dAssets.linux_appimage_arm64.fileName,
-                downloadUrl: `${baseUrl}/${app}/desktop/linux-arm64/latest`,
-                sizeBytes: dAssets.linux_appimage_arm64.sizeBytes || 0,
-                formattedSize: formatBytes(dAssets.linux_appimage_arm64.sizeBytes || 0),
-                isR2Cached: true,
-              });
-            }
-            if (dAssets.linux_deb) {
-              list.push({
-                platform: "linux-deb",
-                platformLabel: "Linux (x86_64) · DEB",
-                fileName: dAssets.linux_deb.fileName,
-                downloadUrl: `${baseUrl}/${app}/desktop/${desktopVersion}/${dAssets.linux_deb.fileName}`,
-                sizeBytes: dAssets.linux_deb.sizeBytes || 0,
-                formattedSize: formatBytes(dAssets.linux_deb.sizeBytes || 0),
-                isR2Cached: true,
-              });
-            }
-            if (dAssets.linux_deb_arm64) {
-              list.push({
-                platform: "linux-deb",
-                platformLabel: "Linux (ARM64) · DEB",
-                fileName: dAssets.linux_deb_arm64.fileName,
-                downloadUrl: `${baseUrl}/${app}/desktop/${desktopVersion}/${dAssets.linux_deb_arm64.fileName}`,
-                sizeBytes: dAssets.linux_deb_arm64.sizeBytes || 0,
-                formattedSize: formatBytes(dAssets.linux_deb_arm64.sizeBytes || 0),
-                isR2Cached: true,
-              });
-            }
-            if (list.length > 0) {
-              desktopAssets = list;
-            }
-          }
-        }
-        if (vData.ios?.version) {
-          iosVersion = vData.ios.version;
-          if (vData.ios.ipa?.fileName) {
-            iosFileName = vData.ios.ipa.fileName;
-          }
-          if (vData.ios.ipa?.sizeBytes) {
-            iosSizeBytes = vData.ios.ipa.sizeBytes;
-          }
-          if (vData.updatedAt) {
-            iosPublishedAt = vData.updatedAt;
-          }
-        }
-        if (vData.android?.version) {
-          androidVersion = vData.android.version;
-          if (vData.android.apk?.fileName) {
-            androidFileName = vData.android.apk.fileName;
-          }
-          if (vData.android.apk?.sizeBytes) {
-            androidSizeBytes = vData.android.apk.sizeBytes;
-          }
-          if (vData.updatedAt) {
-            androidPublishedAt = vData.updatedAt;
-          }
-        }
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  // 3. 检查并确保清单中包含 R2 version.json 指定的桌面版本
-  const existingDesktop = releases.find(
-    (r) =>
-      r.version === desktopVersion ||
-      r.tagName === `v${desktopVersion}` ||
-      r.tagName === `desktop-v${desktopVersion}`,
+  origin: string,
+): Promise<AppVersionManifest> {
+  const records = await readCatalogRecords(app, env);
+  const legacy = app === LEGACY_APP_ID ? await readLegacyVersion(env) : undefined;
+  if (records.length === 0 && legacy) return rewriteVersionAssetUrls({ ...legacy, app }, origin);
+  const manifest = await buildCatalog(app, githubRepo, env, origin, records, legacy);
+  const selected = await buildVersionManifestFromRecords(app, records, origin);
+  const result: AppVersionManifest = { ...selected, app, updatedAt: manifest.updatedAt };
+  const desktop = manifest.releases.find(
+    (release) => release.category === "desktop" && release.isLatest,
   );
-
-  if (!existingDesktop) {
-    releases.unshift({
-      version: desktopVersion,
-      tagName: `v${desktopVersion}`,
-      publishedAt: new Date().toISOString(),
-      isLatest: true,
-      isPrerelease: false,
-      category: "desktop",
-      releaseNotesUrl: `https://github.com/${githubRepo}/releases/tag/v${desktopVersion}`,
-      assets:
-        desktopAssets.length > 0
-          ? desktopAssets
-          : [
-              {
-                platform: "macos-arm64",
-                platformLabel: "macOS (Apple Silicon) · DMG",
-                fileName: `Inkpoint_${desktopVersion}_aarch64.dmg`,
-                downloadUrl: `${baseUrl}/${app}/desktop/macos/latest`,
-                sizeBytes: 30680892,
-                formattedSize: "29.3 MB",
-                isR2Cached: true,
-              },
-              {
-                platform: "windows-x64",
-                platformLabel: "Windows (x64) · Setup",
-                fileName: `Inkpoint_${desktopVersion}_x64-setup.exe`,
-                downloadUrl: `${baseUrl}/${app}/desktop/windows/latest`,
-                sizeBytes: 8072766,
-                formattedSize: "7.7 MB",
-                isR2Cached: true,
-              },
-              {
-                platform: "linux-appimage",
-                platformLabel: "Linux (x86_64) · AppImage",
-                fileName: `Inkpoint_${desktopVersion}_amd64.AppImage`,
-                downloadUrl: `${baseUrl}/${app}/desktop/linux/latest`,
-                sizeBytes: 91474424,
-                formattedSize: "87.2 MB",
-                isR2Cached: true,
-              },
-            ],
-    });
-
-    for (let i = 1; i < releases.length; i++) {
-      if (releases[i].category === "desktop") {
-        releases[i].isLatest = false;
-      }
-    }
-  }
-
-  // 4. 枚举与合并全量 Android Release 列表（从 R2 Bucket、version.json 与已存在清单汇总）
-  const androidMap = new Map<string, ReleaseInfo>();
-
-  // A. 首先保留当前 releases 列表中已有的 Android 记录
-  for (const r of releases) {
-    if (r.category === "android" || r.assets.some((a) => a.platform === "android")) {
-      androidMap.set(r.version, {
-        ...r,
-        category: "android",
-      });
-    }
-  }
-
-  // A2. 从内置 fallback 清单补充已知 Android 发布
-  const fallback = fallbackManifest as unknown as ReleasesManifest;
-  if (Array.isArray(fallback?.releases)) {
-    for (const r of fallback.releases) {
-      if (
-        (r.category === "android" || r.assets?.some((a) => a.platform === "android")) &&
-        !androidMap.has(r.version)
-      ) {
-        androidMap.set(r.version, {
-          ...r,
-          category: "android",
-        });
-      }
-    }
-  }
-
-  // B. 扫描 R2 存储桶中物理存在的所有 Android APK 版本
-  if (env.RELEASE_BUCKET && typeof env.RELEASE_BUCKET.list === "function") {
-    try {
-      const listRes = await env.RELEASE_BUCKET.list({ prefix: `${app}/android/` });
-      if (Array.isArray(listRes?.objects)) {
-        for (const obj of listRes.objects) {
-          const match = obj.key.match(new RegExp(`^${app}/android/([^/]+)/([^/]+\\.apk)$`));
-          if (match) {
-            const v = match[1];
-            const fileName = match[2];
-            if (v !== "latest" && !fileName.includes("unaligned")) {
-              const asset: ReleaseAssetInfo = {
-                platform: "android",
-                platformLabel: "Android · APK (Beta)",
-                fileName,
-                downloadUrl: `${baseUrl}/${app}/android/${v}/${fileName}`,
-                sizeBytes: obj.size,
-                formattedSize: formatBytes(obj.size),
-                isR2Cached: true,
-              };
-
-              const existing = androidMap.get(v);
-              if (!existing) {
-                androidMap.set(v, {
-                  version: v,
-                  tagName: `android-v${v}`,
-                  publishedAt: obj.uploaded ? obj.uploaded.toISOString() : new Date().toISOString(),
-                  isLatest: false,
-                  isPrerelease: true,
-                  category: "android",
-                  releaseNotesUrl: `https://github.com/${githubRepo}/releases/tag/android-v${v}`,
-                  assets: [asset],
-                });
-              } else if (!existing.assets.some((a) => a.fileName === fileName)) {
-                existing.assets.push(asset);
-              }
-            }
-          }
-        }
-      }
-    } catch {
-      // 容灾忽略
-    }
-  }
-
-  // C. 确保 version.json 中指定的最新 Android 版本也在 map 中
-  if (androidVersion && !androidMap.has(androidVersion)) {
-    androidMap.set(androidVersion, {
-      version: androidVersion,
-      tagName: `android-v${androidVersion}`,
-      publishedAt: androidPublishedAt,
-      isLatest: false,
-      isPrerelease: true,
-      category: "android",
-      releaseNotesUrl: `https://github.com/${githubRepo}/releases/tag/android-v${androidVersion}`,
-      assets: [
-        {
-          platform: "android",
-          platformLabel: "Android · APK (Beta)",
-          fileName: androidFileName,
-          downloadUrl: `${baseUrl}/${app}/android/${androidVersion}/${androidFileName}`,
-          sizeBytes: androidSizeBytes,
-          formattedSize: formatBytes(androidSizeBytes),
-          isR2Cached: true,
-        },
-      ],
-    });
-  }
-
-  // D. 排序并标记最新版本
-  const sortedAndroid = Array.from(androidMap.values()).toSorted((a, b) =>
-    compareSemver(b.version, a.version),
+  const android = manifest.releases.find(
+    (release) => release.category === "android" && release.isLatest,
   );
-
-  for (let i = 0; i < sortedAndroid.length; i++) {
-    sortedAndroid[i].isLatest = i === 0;
+  const ios = manifest.releases.find((release) => release.category === "ios" && release.isLatest);
+  if (!result.desktop && desktop) {
+    result.desktop =
+      legacy?.desktop?.version === desktop.version
+        ? legacy.desktop
+        : {
+            version: desktop.version,
+            releaseNotesUrl: desktop.releaseNotesUrl,
+            assets: inferLegacyDesktopAssets(desktop),
+          };
   }
-
-  // E. 从 releases 中剔除旧的 Android 项，并将有序的全部 Android 版本追加进去
-  releases = releases.filter(
-    (r) => r.category !== "android" && !r.assets.some((a) => a.platform === "android"),
-  );
-  releases.push(...sortedAndroid);
-
-  // F. iOS 归档：从清单里已有 ios 条目 + version.json 的 ios 节点重建（iOS 无 GitHub Release）
-  const iosMap = new Map<string, ReleaseInfo>();
-  for (const r of releases) {
-    if (r.category === "ios" || r.assets?.some((a) => a.platform === "ios")) {
-      iosMap.set(r.version, { ...r, category: "ios" });
+  const apk = android?.assets.find((asset) => asset.platform === "android");
+  if (!result.android && android) {
+    if (legacy?.android?.version === android.version && legacy.android.apk) {
+      result.android = legacy.android;
+    } else if (apk) {
+      result.android = {
+        version: android.version,
+        releaseNotesUrl: android.releaseNotesUrl,
+        apk: legacyPlatformAsset(android, apk),
+      };
     }
   }
-
-  if (iosVersion && !iosMap.has(iosVersion)) {
-    const fileName = iosFileName || `Inkpoint-${iosVersion}-unsigned.ipa`;
-    iosMap.set(iosVersion, {
-      version: iosVersion,
-      tagName: `ios-ipa-v${iosVersion}`,
-      publishedAt: iosPublishedAt || new Date().toISOString(),
-      isLatest: false,
-      isPrerelease: true,
-      category: "ios",
-      releaseNotesUrl: `https://github.com/${githubRepo}/releases/tag/ios-ipa-v${iosVersion}`,
-      assets: [
-        {
-          platform: "ios",
-          platformLabel: "iOS · 未签名 IPA（自签安装）",
-          fileName,
-          downloadUrl: `${baseUrl}/${app}/ios/${iosVersion}/${fileName}`,
-          sizeBytes: iosSizeBytes,
-          formattedSize: formatBytes(iosSizeBytes),
-          isR2Cached: true,
-        },
-      ],
-    });
+  const ipa = ios?.assets.find((asset) => asset.platform === "ios");
+  if (!result.ios && ios) {
+    result.ios =
+      legacy?.ios?.version === ios.version
+        ? legacy.ios
+        : {
+            version: ios.version,
+            releaseNotesUrl: ios.releaseNotesUrl,
+            ipa: ipa ? { ...legacyPlatformAsset(ios, ipa), unsigned: true } : undefined,
+          };
   }
+  return rewriteVersionAssetUrls(result, origin);
+}
 
-  const sortedIos = Array.from(iosMap.values()).toSorted((a, b) =>
-    compareSemver(b.version, a.version),
-  );
-
-  for (let i = 0; i < sortedIos.length; i++) {
-    sortedIos[i].isLatest = i === 0;
-  }
-
-  releases = releases.filter(
-    (r) => r.category !== "ios" && !r.assets?.some((a) => a.platform === "ios"),
-  );
-  releases.push(...sortedIos);
-
-  // 5. 计算各端最新版本与直达摘要
-  const desktopRelease = releases.find((r) => r.category === "desktop");
-  const topAndroid = sortedAndroid[0];
-  const topIos = sortedIos[0];
-
-  const latestDesktopVersion = desktopRelease?.version || releases[0]?.version || desktopVersion;
-  const latestAndroidVersion = topAndroid?.version || androidVersion;
-  const latestIosVersion = topIos?.version || iosVersion;
-
-  return {
-    app,
-    updatedAt: new Date().toISOString(),
-    total: releases.length,
-    latestVersion: latestDesktopVersion,
-    latestDesktopVersion,
-    latestAndroidVersion,
-    latestIosVersion,
-    latestReleases: {
-      desktop: {
-        version: latestDesktopVersion,
-        downloadUrl: `${baseUrl}/${app}/${latestDesktopVersion}/`,
-        assets: desktopRelease?.assets || [],
-      },
-      android: {
-        version: latestAndroidVersion,
-        downloadUrl: `${baseUrl}/${app}/android/latest`,
-        fileName: topAndroid?.assets?.[0]?.fileName || androidFileName,
-        formattedSize: topAndroid?.assets?.[0]?.formattedSize || formatBytes(androidSizeBytes),
-      },
-      ios: latestIosVersion
-        ? {
-            version: latestIosVersion,
-            downloadUrl: `${baseUrl}/${app}/ios/latest`,
-            platformLabel: "iOS · 未签名 IPA（自签安装）",
-            fileName:
-              topIos?.assets?.[0]?.fileName ||
-              iosFileName ||
-              `Inkpoint-${latestIosVersion}-unsigned.ipa`,
-            formattedSize: topIos?.assets?.[0]?.formattedSize || formatBytes(iosSizeBytes),
-          }
-        : undefined,
-    },
-    releases,
+function rewriteVersionAssetUrls(result: AppVersionManifest, origin: string): AppVersionManifest {
+  const rewrite = (asset: PlatformAssetInfo): void => {
+    if (asset.downloadUrl) asset.downloadUrl = rewriteDistributionUrl(asset.downloadUrl, origin);
   };
+  for (const asset of Object.values(result.desktop?.assets ?? {})) if (asset) rewrite(asset);
+  if (result.android?.apk) rewrite(result.android.apk);
+  if (result.ios?.ipa) rewrite(result.ios.ipa);
+  return result;
 }

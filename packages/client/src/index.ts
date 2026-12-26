@@ -6,24 +6,24 @@
  * （重试、校验、并发）与在 Node 脚本里手写调用完全一致，不会出现两套语义。
  */
 
-import { basename } from "node:path";
 import {
-  classifyAssetFile,
-  getMimeType,
   routes,
-  type AppVersionManifest,
   type AssetArch,
   type CompleteReleaseResponse,
   type CreateReleaseRequest,
   type CreateReleaseResponse,
-  type PublishAssetRequest,
   type ReleaseCategory,
   type ReleaseChannel,
   type ReleasePlatform,
   type ReleaseRecord,
-  type ReleasesManifest,
 } from "@inkpoint/downloads-contract";
 import { DownloadCenterError, defaultRetryDelay, requestJson } from "./http.ts";
+import { planPublish } from "./plan.ts";
+import {
+  createDownloadCenterReader,
+  type DownloadCenterReader,
+  type DownloadCenterReaderOptions,
+} from "./read.ts";
 import { sha256File, uploadFile } from "./upload.ts";
 
 export { DownloadCenterError } from "./http.ts";
@@ -77,20 +77,12 @@ export type PublishProgressEvent =
   | { stage: "uploaded"; fileName: string; index: number; total: number }
   | { stage: "complete"; releaseId: string };
 
-export interface DownloadCenterOptions {
-  /** 下载中心地址，例如 `https://download.jiaqi.im`。 */
-  baseUrl: string;
+export interface DownloadCenterOptions extends DownloadCenterReaderOptions {
   /** 发布令牌（`dct_` 前缀）。读取公开清单时不需要。 */
   token?: string;
-  fetch?: typeof globalThis.fetch;
-  /** 单个请求的重试次数，默认 3。 */
-  retries?: number;
-  retryDelayMs?: (attempt: number) => number;
 }
 
-export interface DownloadCenter {
-  listReleases(app: string): Promise<ReleasesManifest>;
-  getVersionManifest(app: string): Promise<AppVersionManifest>;
+export interface DownloadCenter extends DownloadCenterReader {
   createRelease(app: string, request: CreateReleaseRequest): Promise<CreateReleaseResponse>;
   completeRelease(app: string, releaseId: string): Promise<CompleteReleaseResponse>;
   yankRelease(app: string, releaseId: string): Promise<ReleaseRecord>;
@@ -99,13 +91,14 @@ export interface DownloadCenter {
 }
 
 export function createDownloadCenter(options: DownloadCenterOptions): DownloadCenter {
-  const baseUrl = options.baseUrl.replace(/\/+$/, "");
+  const { baseUrl } = options;
   const fetchImpl = options.fetch ?? globalThis.fetch;
   const retries = options.retries ?? 3;
   const retryDelayMs = options.retryDelayMs ?? defaultRetryDelay;
 
-  const call = <T>(path: string, method: string, body?: unknown, auth = true): Promise<T> =>
-    requestJson<T>({
+  const call = <T>(path: string, method: string, body?: unknown): Promise<T> => {
+    const token = requireToken(options.token);
+    return requestJson<T>({
       baseUrl,
       path,
       method,
@@ -113,60 +106,42 @@ export function createDownloadCenter(options: DownloadCenterOptions): DownloadCe
       retries,
       fetchImpl,
       retryDelayMs,
-      token: auth ? requireToken(options.token) : undefined,
+      init: { headers: { Authorization: `Bearer ${token}` }, redirect: "manual" },
+    }).catch((error: unknown) => {
+      throw redactPublishError(error, token, method, path);
     });
+  };
 
   const center: DownloadCenter = {
-    listReleases: (app) => call(routes.releases(app), "GET", undefined, false),
-    getVersionManifest: (app) => call(routes.versionJson(app), "GET", undefined, false),
+    ...createDownloadCenterReader({ baseUrl, fetch: fetchImpl, retries, retryDelayMs }),
     createRelease: (app, request) => call(routes.publishReleases(app), "POST", request),
     completeRelease: (app, releaseId) => call(routes.completeRelease(app, releaseId), "POST"),
-    yankRelease: (app, releaseId) => call(routes.yankRelease(app, releaseId), "DELETE"),
+    async yankRelease(app, releaseId) {
+      const { release } = await call<{ release: ReleaseRecord }>(
+        routes.yankRelease(app, releaseId),
+        "DELETE",
+      );
+      return release;
+    },
     purge: (app) => call(routes.publishPurge(app), "POST"),
 
     async publish(publishOptions) {
-      const { app, version, files, onProgress } = publishOptions;
-      if (files.length === 0) {
-        throw new DownloadCenterError("publish requires at least one file", {
-          code: "invalid_request",
-        });
-      }
-
-      // 1. 计算摘要并确定最终文件名：文件名会进入对象键与下载 URL，重复即冲突。
-      const seen = new Set<string>();
-      const assets: PublishAssetRequest[] = [];
-      const digests = new Map<string, { sha256: string; sizeBytes: number }>();
-
-      for (const [index, file] of files.entries()) {
-        const fileName = file.fileName ?? basename(file.path);
-        if (seen.has(fileName)) {
-          throw new DownloadCenterError(`duplicate file name in publish request: ${fileName}`, {
-            code: "invalid_request",
-          });
-        }
-        seen.add(fileName);
-
+      const { app, version, onProgress } = publishOptions;
+      const { category, files } = await planPublish(publishOptions);
+      requireToken(options.token);
+      const total = files.length;
+      const assets = [];
+      for (const [index, { path, asset }] of files.entries()) {
+        const { fileName } = asset;
         onProgress?.({ stage: "hash", fileName, index, total: files.length });
-        const digest =
-          file.sha256 !== undefined
-            ? { sha256: file.sha256, sizeBytes: (await sha256File(file.path)).sizeBytes }
-            : await sha256File(file.path);
-        digests.set(fileName, digest);
-
-        const classification = classifyAssetFile(fileName);
-        assets.push({
-          fileName,
-          platform: file.platform ?? classification.platform,
-          arch: file.arch ?? classification.arch,
-          contentType: file.contentType ?? getMimeType(fileName),
-          sha256: digest.sha256,
-        });
+        const sha256 = asset.sha256 ?? (await sha256File(path)).sha256;
+        assets.push({ ...asset, sha256 });
       }
 
       // 2. 登记发布，换取预签名直传地址。
       const created = await center.createRelease(app, {
         version,
-        category: publishOptions.category,
+        category,
         channel: publishOptions.channel,
         notes: publishOptions.notes,
         releaseNotesUrl: publishOptions.releaseNotesUrl,
@@ -175,36 +150,46 @@ export function createDownloadCenter(options: DownloadCenterOptions): DownloadCe
       });
 
       const uploadsByFile = new Map(created.uploads.map((upload) => [upload.fileName, upload]));
-      const queue = files.map((file, index) => ({ file, index }));
-      let cursor = 0;
-      const total = files.length;
-
-      // 3. 限并发上传：每个 worker 从队列里取下一个文件，直到取完。
-      const worker = async (): Promise<void> => {
-        while (cursor < queue.length) {
-          const { file, index } = queue[cursor++];
-          const fileName = file.fileName ?? basename(file.path);
-          const upload = uploadsByFile.get(fileName);
-          if (!upload) {
-            throw new DownloadCenterError(`server did not return an upload URL for ${fileName}`, {
-              code: "invalid_request",
-            });
-          }
-          onProgress?.({ stage: "upload", fileName, index, total });
-          await uploadFile({
-            filePath: file.path,
-            url: upload.url,
-            headers: upload.headers,
-            retries,
-            fetchImpl,
-            retryDelayMs,
+      const queue = files.map(({ path, asset }, index) => {
+        const { fileName } = asset;
+        const upload = uploadsByFile.get(fileName);
+        if (!upload) {
+          throw new DownloadCenterError(`server did not return an upload URL for ${fileName}`, {
+            code: "invalid_request",
           });
-          onProgress?.({ stage: "uploaded", fileName, index, total });
+        }
+        return { path, fileName, index, upload };
+      });
+
+      // 上传失败后等已经开始的 PUT 结束，再允许调用方重试同一草稿。
+      let cursor = 0;
+      let uploadFailed = false;
+      const worker = async (): Promise<void> => {
+        try {
+          while (cursor < queue.length) {
+            if (uploadFailed) return;
+            const { path, fileName, index, upload } = queue[cursor++];
+            onProgress?.({ stage: "upload", fileName, index, total });
+            await uploadFile({
+              filePath: path,
+              url: upload.url,
+              headers: upload.headers,
+              retries,
+              fetchImpl,
+              retryDelayMs,
+            });
+            onProgress?.({ stage: "uploaded", fileName, index, total });
+          }
+        } catch (error) {
+          uploadFailed = true;
+          throw error;
         }
       };
 
-      const concurrency = Math.max(1, Math.min(publishOptions.concurrency ?? 3, total));
-      await Promise.all(Array.from({ length: concurrency }, worker));
+      const concurrency = Math.min(publishOptions.concurrency ?? 3, total);
+      const results = await Promise.allSettled(Array.from({ length: concurrency }, worker));
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure) throw failure.reason;
 
       // 4. 提交：服务端核对对象已落盘，写发布记录并让新版本对外可见。
       onProgress?.({ stage: "complete", releaseId: created.release.id });
@@ -213,6 +198,34 @@ export function createDownloadCenter(options: DownloadCenterOptions): DownloadCe
   };
 
   return center;
+}
+
+function redactPublishError(
+  error: unknown,
+  token: string,
+  method: string,
+  path: string,
+): DownloadCenterError {
+  if (!(error instanceof DownloadCenterError)) {
+    return new DownloadCenterError(`${method} ${path} request failed`);
+  }
+  const redact = (value: string) =>
+    value
+      .replaceAll(token, "[redacted]")
+      .replace(/(X-Amz-(?:Credential|Security-Token|Signature)=)[^&\s"'<>]+/gi, "$1[redacted]");
+  const body =
+    error.body === undefined
+      ? undefined
+      : JSON.parse(
+          JSON.stringify(error.body, (_key, value: unknown) =>
+            typeof value === "string" ? redact(value) : value,
+          ),
+        );
+  return new DownloadCenterError(redact(error.message), {
+    status: error.status,
+    code: error.code,
+    body,
+  });
 }
 
 function requireToken(token: string | undefined): string {

@@ -4,6 +4,7 @@ import { inferPlatformFromPath } from "../src/analytics.ts";
 import { matchDesktopAsset } from "../src/distribution/platform-assets.ts";
 import { buildReleasesManifest } from "../src/releases/manifest.ts";
 import { handleRequest } from "../src/router.ts";
+import { createTestD1 } from "./support/d1.ts";
 import type { Env } from "../src/types.ts";
 import fallbackManifest from "../src/fallback-releases.json";
 
@@ -28,6 +29,18 @@ function fallbackVersions(category: "desktop" | "android" | "ios"): string[] {
 }
 
 const fallbackAndroidVersions = fallbackVersions("android");
+
+async function downloadEvents(db: D1Database): Promise<string[][]> {
+  const { results } = await db
+    .prepare("SELECT app, platform, version, file_name FROM downloads ORDER BY id")
+    .all<{ app: string; platform: string; version: string; file_name: string }>();
+  return results.map(({ app, platform, version, file_name }) => [
+    app,
+    platform,
+    version,
+    file_name,
+  ]);
+}
 
 describe("Distribution Worker Router & Matcher", () => {
   beforeEach(() => {
@@ -139,14 +152,7 @@ describe("Distribution Worker Router & Matcher", () => {
     const mockBucket = {
       get: async (key: string) => {
         if (key === "inkpoint/version.json") {
-          return {
-            body: new ReadableStream({
-              start(controller) {
-                controller.enqueue(new TextEncoder().encode(JSON.stringify(mockManifest)));
-                controller.close();
-              },
-            }),
-          };
+          return { text: async () => JSON.stringify(mockManifest) };
         }
         return null;
       },
@@ -166,7 +172,6 @@ describe("Distribution Worker Router & Matcher", () => {
 
   it("should attribute Android latest aliases to the concrete manifest version", async () => {
     const waitUntilCalls: Promise<unknown>[] = [];
-    const insertedRows: unknown[][] = [];
     vi.stubGlobal("caches", {
       default: { match: async () => undefined, put: async () => undefined },
     });
@@ -197,13 +202,7 @@ describe("Distribution Worker Router & Matcher", () => {
         return null;
       },
     };
-    const mockDb = {
-      prepare: () => ({
-        bind: (...values: unknown[]) => ({
-          run: async () => insertedRows.push(values),
-        }),
-      }),
-    } as unknown as D1Database;
+    const db = createTestD1();
     const ctx = {
       waitUntil: (promise: Promise<unknown>) => waitUntilCalls.push(promise),
     } as unknown as ExecutionContext;
@@ -215,7 +214,7 @@ describe("Distribution Worker Router & Matcher", () => {
       {
         DEFAULT_APP: "inkpoint",
         RELEASE_BUCKET: mockBucket as unknown as R2Bucket,
-        DOWNLOAD_ANALYTICS: mockDb,
+        DOWNLOAD_ANALYTICS: db,
         HMAC_SALT: "test-salt",
       },
       ctx,
@@ -223,11 +222,8 @@ describe("Distribution Worker Router & Matcher", () => {
     await Promise.all(waitUntilCalls);
 
     expect(res.status).toBe(200);
-    expect(insertedRows[0]?.slice(0, 4)).toEqual([
-      "inkpoint",
-      "android",
-      "0.1.1",
-      "Inkpoint_0.1.1.apk",
+    expect(await downloadEvents(db)).toEqual([
+      ["inkpoint", "android", "0.1.1", "Inkpoint_0.1.1.apk"],
     ]);
   });
 
@@ -248,11 +244,7 @@ describe("Distribution Worker Router & Matcher", () => {
         return null;
       },
     };
-    const mockDb = {
-      prepare: () => {
-        throw new Error("analytics must not be called");
-      },
-    } as unknown as D1Database;
+    const db = createTestD1();
     const ctx = {
       waitUntil: (promise: Promise<unknown>) => waitUntilCalls.push(promise),
     } as unknown as ExecutionContext;
@@ -262,13 +254,14 @@ describe("Distribution Worker Router & Matcher", () => {
       {
         DEFAULT_APP: "inkpoint",
         RELEASE_BUCKET: mockBucket as unknown as R2Bucket,
-        DOWNLOAD_ANALYTICS: mockDb,
+        DOWNLOAD_ANALYTICS: db,
       },
       ctx,
     );
 
     expect(res.status).toBe(200);
     expect(waitUntilCalls).toHaveLength(0);
+    expect(await downloadEvents(db)).toEqual([]);
   });
 
   it("should return 404 with helpful error when Android APK is not in R2", async () => {
@@ -501,7 +494,6 @@ describe("Distribution Worker Router & Matcher", () => {
 
   it("should attribute desktop latest aliases to the concrete manifest version", async () => {
     const waitUntilCalls: Promise<unknown>[] = [];
-    const insertedRows: unknown[][] = [];
     vi.stubGlobal("caches", {
       default: {
         match: async () => undefined,
@@ -541,15 +533,7 @@ describe("Distribution Worker Router & Matcher", () => {
         return null;
       },
     };
-    const mockDb = {
-      prepare: () => ({
-        bind: (...values: unknown[]) => ({
-          run: async () => {
-            insertedRows.push(values);
-          },
-        }),
-      }),
-    } as unknown as D1Database;
+    const db = createTestD1();
     const ctx = {
       waitUntil: (promise: Promise<unknown>) => waitUntilCalls.push(promise),
     } as unknown as ExecutionContext;
@@ -561,7 +545,7 @@ describe("Distribution Worker Router & Matcher", () => {
       {
         DEFAULT_APP: "inkpoint",
         RELEASE_BUCKET: mockBucket as unknown as R2Bucket,
-        DOWNLOAD_ANALYTICS: mockDb,
+        DOWNLOAD_ANALYTICS: db,
         HMAC_SALT: "test-salt",
       },
       ctx,
@@ -569,29 +553,15 @@ describe("Distribution Worker Router & Matcher", () => {
     await Promise.all(waitUntilCalls);
 
     expect(res.status).toBe(200);
-    expect(insertedRows).toHaveLength(1);
-    expect(insertedRows[0]?.slice(0, 4)).toEqual([
-      "inkpoint",
-      "macos-arm64",
-      "0.11.0",
-      "Inkpoint_0.11.0_aarch64.dmg",
+    expect(await downloadEvents(db)).toEqual([
+      ["inkpoint", "macos-arm64", "0.11.0", "Inkpoint_0.11.0_aarch64.dmg"],
     ]);
   });
 
-  it("should ignore analytics for unsupported app path segments", async () => {
+  it("should reject unsupported app path segments without reading objects or recording analytics", async () => {
     const waitUntilCalls: Promise<unknown>[] = [];
-    const mockBucket = {
-      get: async (key: string) => {
-        if (key === "sitemap.xml/desktop/0.11.0/Inkpoint.app.tar.gz") {
-          return {
-            body: new ReadableStream(),
-            httpEtag: "etag-invalid-app",
-            writeHttpMetadata: (_headers: Headers) => {},
-          } as unknown as R2ObjectBody;
-        }
-        return null;
-      },
-    };
+    const getObject = vi.fn();
+    const db = createTestD1();
     const ctx = {
       waitUntil: (promise: Promise<unknown>) => waitUntilCalls.push(promise),
     } as unknown as ExecutionContext;
@@ -600,14 +570,16 @@ describe("Distribution Worker Router & Matcher", () => {
       new Request("https://download.jiaqi.im/sitemap.xml/desktop/0.11.0/Inkpoint.app.tar.gz"),
       {
         DEFAULT_APP: "inkpoint",
-        RELEASE_BUCKET: mockBucket as unknown as R2Bucket,
-        DOWNLOAD_ANALYTICS: {} as D1Database,
+        RELEASE_BUCKET: { get: getObject } as unknown as R2Bucket,
+        DOWNLOAD_ANALYTICS: db,
       },
       ctx,
     );
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(404);
+    expect(getObject).not.toHaveBeenCalled();
     expect(waitUntilCalls).toHaveLength(0);
+    expect(await downloadEvents(db)).toEqual([]);
   });
 
   it("should serve desktop versioned artifact directly from R2 when available", async () => {
@@ -728,11 +700,12 @@ describe("Distribution Worker Router & Matcher", () => {
       get: async (key: string) => {
         if (key === "inkpoint/version.json") {
           return {
-            body: JSON.stringify({
-              app: "inkpoint",
-              desktop: { version: "0.10.2" },
-              android: { version: "0.1.1" },
-            }),
+            text: async () =>
+              JSON.stringify({
+                app: "inkpoint",
+                desktop: { version: "0.10.2" },
+                android: { version: "0.1.1" },
+              }),
           };
         }
         return null;
@@ -954,19 +927,18 @@ describe("Distribution Worker Router & Matcher", () => {
     ).toBe(true);
   });
 
-  it("should return edge ISR Cache-Control headers on HTML and API responses", async () => {
-    const req = new Request("https://download.jiaqi.im/inkpoint/desktop", {
-      headers: { Accept: "text/html" },
-    });
-    const env: Env = {
-      DEFAULT_APP: "inkpoint",
-    };
-
-    const res = await handleRequest(req, env);
-    expect(res.status).toBe(200);
-    expect(res.headers.get("Cache-Control")).toBe(
-      "public, max-age=60, s-maxage=600, stale-while-revalidate=86400",
-    );
+  it("keeps legacy catalog caching without a D1 binding and revalidates every record-backed read", async () => {
+    for (const path of ["/inkpoint/desktop", "/api/inkpoint/releases"]) {
+      const req = new Request(`https://download.jiaqi.im${path}`);
+      const legacy = await handleRequest(req, { DEFAULT_APP: "inkpoint" });
+      expect(legacy.status).toBe(200);
+      expect(legacy.headers.get("Cache-Control")).toBe(
+        "public, max-age=60, s-maxage=600, stale-while-revalidate=86400",
+      );
+      const managed = await handleRequest(req, { DOWNLOAD_ANALYTICS: createTestD1() });
+      expect(managed.status).toBe(200);
+      expect(managed.headers.get("Cache-Control")).toBe("no-store");
+    }
   });
 
   it("should dynamically render newly updated version from R2 version.json without static rebuild", async () => {
@@ -1216,7 +1188,6 @@ describe("Distribution Worker Router & Matcher", () => {
 
   it("should serve the latest unsigned iOS IPA directly from R2 and attribute it to the manifest version", async () => {
     const waitUntilCalls: Promise<unknown>[] = [];
-    const insertedRows: unknown[][] = [];
     vi.stubGlobal("caches", {
       default: { match: async () => undefined, put: async () => undefined },
     });
@@ -1248,13 +1219,7 @@ describe("Distribution Worker Router & Matcher", () => {
         return null;
       },
     };
-    const mockDb = {
-      prepare: () => ({
-        bind: (...values: unknown[]) => ({
-          run: async () => insertedRows.push(values),
-        }),
-      }),
-    } as unknown as D1Database;
+    const db = createTestD1();
     const ctx = {
       waitUntil: (promise: Promise<unknown>) => waitUntilCalls.push(promise),
     } as unknown as ExecutionContext;
@@ -1266,7 +1231,7 @@ describe("Distribution Worker Router & Matcher", () => {
       {
         DEFAULT_APP: "inkpoint",
         RELEASE_BUCKET: mockBucket as unknown as R2Bucket,
-        DOWNLOAD_ANALYTICS: mockDb,
+        DOWNLOAD_ANALYTICS: db,
         HMAC_SALT: "test-salt",
       },
       ctx,
@@ -1275,11 +1240,8 @@ describe("Distribution Worker Router & Matcher", () => {
 
     expect(res.status).toBe(200);
     expect(res.headers.get("Content-Disposition")).toContain("Inkpoint-0.2.1-unsigned.ipa");
-    expect(insertedRows[0]?.slice(0, 4)).toEqual([
-      "inkpoint",
-      "ios",
-      "0.2.1",
-      "Inkpoint-0.2.1-unsigned.ipa",
+    expect(await downloadEvents(db)).toEqual([
+      ["inkpoint", "ios", "0.2.1", "Inkpoint-0.2.1-unsigned.ipa"],
     ]);
   });
 

@@ -1,240 +1,271 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { RecordError } from "../src/records/db.ts";
 import {
   completeRelease,
   getRelease,
+  listAppReleases,
   listPublishedReleases,
+  lookupStableAsset,
+  lookupStableRelease,
+  lookupVersionAsset,
   upsertDraft,
   yankRelease,
 } from "../src/records/releases.ts";
+import type { CreateReleaseAssetInput, UpsertDraftInput } from "../src/records/releases.ts";
 import { createTestD1, seedApp } from "./support/d1.ts";
-import { createFakeR2, uploadToFakeR2 } from "./support/r2.ts";
+import { createPublicationR2 } from "./support/publication-r2.ts";
 
-const dmg = {
-  fileName: "Inkpoint_0.21.2_aarch64.dmg",
-  objectKey: "inkpoint/desktop/0.21.2/Inkpoint_0.21.2_aarch64.dmg",
-  platform: "macos-arm64" as const,
-  arch: "arm64" as const,
+const dmg: CreateReleaseAssetInput = {
+  fileName: "shared_aarch64.dmg",
+  platform: "macos-arm64",
+  arch: "arm64",
   contentType: "application/x-apple-diskimage",
   isPrimary: true,
 };
 
-function makeDraft(overrides: Partial<Parameters<typeof upsertDraft>[1]> = {}) {
+const updater: CreateReleaseAssetInput = {
+  fileName: "updater.json",
+  platform: "other",
+  arch: "none",
+  contentType: "application/json",
+  isPrimary: false,
+};
+
+function fixture() {
+  const db = createTestD1();
+  const bucket = createPublicationR2();
+  seedApp(db);
+  seedApp(db, "otherapp");
   return {
-    app: "inkpoint",
-    version: "0.21.2",
-    category: "desktop" as const,
-    channel: "stable" as const,
-    assets: [dmg],
-    ...overrides,
+    db,
+    bucket,
+    draft(overrides: Partial<UpsertDraftInput> = {}) {
+      return upsertDraft(db, {
+        app: "inkpoint",
+        version: "1.2.3",
+        category: "desktop",
+        channel: "stable",
+        assets: [dmg],
+        ...overrides,
+      });
+    },
+    complete(id: string, app = "inkpoint") {
+      return completeRelease(db, bucket, app, id);
+    },
+    async ship(overrides: Partial<UpsertDraftInput> = {}, bytes = "binary") {
+      const { release } = await this.draft(overrides);
+      await Promise.all(release.assets.map((asset) => bucket.put(asset.objectKey, bytes)));
+      return this.complete(release.id, release.app);
+    },
   };
 }
 
-describe("upsertDraft", () => {
-  it("creates a draft with the normalized asset list", async () => {
-    const db = createTestD1();
-    seedApp(db);
-
-    const { release, created } = await upsertDraft(db, makeDraft());
-
+describe("draft generations", () => {
+  it("creates a draft with normalized assets only in its staging namespace", async () => {
+    const f = fixture();
+    const { release, created } = await f.draft();
     expect(created).toBe(true);
     expect(release.status).toBe("draft");
-    expect(release.assets).toHaveLength(1);
-    expect(release.assets[0]).toMatchObject({ fileName: dmg.fileName, arch: "arm64" });
+    expect(release.assets).toMatchObject([
+      {
+        fileName: dmg.fileName,
+        arch: "arm64",
+        objectKey: ["release-staging/inkpoint/desktop/stable/1.2.3", release.id, dmg.fileName].join(
+          "/",
+        ),
+      },
+    ]);
   });
 
-  it("reuses the same draft when CI retries the same version", async () => {
-    const db = createTestD1();
-    seedApp(db);
-
-    const first = await upsertDraft(db, makeDraft());
-    const second = await upsertDraft(db, makeDraft());
-
+  it("reuses the ID for identical requests even when asset order differs", async () => {
+    const f = fixture();
+    const first = await f.draft({ assets: [dmg, updater] });
+    const second = await f.draft({ assets: [updater, dmg] });
     expect(second.created).toBe(false);
-    expect(second.release.id).toBe(first.release.id);
+    expect(second.release).toEqual(first.release);
   });
 
-  it("drops assets that are no longer part of the retried request", async () => {
-    const db = createTestD1();
-    seedApp(db);
-
-    await upsertDraft(
-      db,
-      makeDraft({
-        assets: [
-          dmg,
-          {
-            ...dmg,
-            fileName: "Inkpoint_0.21.2_x64.dmg",
-            objectKey: "inkpoint/desktop/0.21.2/Inkpoint_0.21.2_x64.dmg",
-            platform: "macos-x64",
-            arch: "x64",
-          },
-        ],
-      }),
-    );
-
-    const retried = await upsertDraft(db, makeDraft());
-    expect(retried.release.assets.map((asset) => asset.fileName)).toEqual([dmg.fileName]);
+  it("changes generation when metadata or assets change and rejects superseded IDs", async () => {
+    const f = fixture();
+    const first = (await f.draft({ assets: [dmg, updater] })).release;
+    const second = (await f.draft({ assets: [dmg], notes: "rerun" })).release;
+    expect(second.id).not.toBe(first.id);
+    expect(second.assets.map((asset) => asset.fileName)).toEqual([dmg.fileName]);
+    const stale = [first.id, second.id.split(".")[0]];
+    for (const id of stale) {
+      await expect(f.complete(id)).rejects.toMatchObject({ status: 409 });
+      await expect(getRelease(f.db, "inkpoint", id)).rejects.toMatchObject({ status: 409 });
+      await expect(yankRelease(f.db, "inkpoint", id)).rejects.toMatchObject({ status: 409 });
+    }
+    await f.bucket.put(first.assets[0].objectKey, "stale upload");
+    await expect(f.complete(second.id)).rejects.toMatchObject({ code: "upload_incomplete" });
   });
 
-  it("refuses to overwrite an already published version", async () => {
-    const db = createTestD1();
-    const bucket = createFakeR2();
-    seedApp(db);
+  it("reserves a public URL for one channel, but allows an independent prerelease version", async () => {
+    const f = fixture();
+    await f.ship();
+    await expect(f.draft()).rejects.toMatchObject({ status: 409 });
+    await expect(f.draft({ channel: "beta" })).rejects.toMatchObject({ status: 409 });
+    await expect(f.draft({ channel: "beta", version: "1.2.4-beta.1" })).resolves.toMatchObject({
+      release: { channel: "beta" },
+    });
+  });
 
-    const { release } = await upsertDraft(db, makeDraft());
-    await uploadToFakeR2(bucket, dmg.objectKey, "binary");
-    await completeRelease(db, bucket, "inkpoint", release.id);
-
-    await expect(upsertDraft(db, makeDraft())).rejects.toBeInstanceOf(RecordError);
-    await expect(upsertDraft(db, makeDraft())).rejects.toMatchObject({ status: 409 });
+  it("isolates the same version and filename for two apps", async () => {
+    const f = fixture();
+    const p = await f.ship({}, "A");
+    const q = await f.ship({ app: "otherapp" }, "B");
+    expect(p.id).not.toBe(q.id);
+    expect(p.assets[0].objectKey).not.toBe(q.assets[0].objectKey);
+    expect(await (await f.bucket.get(p.assets[0].objectKey))!.text()).toBe("A");
+    expect(await (await f.bucket.get(q.assets[0].objectKey))!.text()).toBe("B");
+    await expect(f.complete(q.id)).rejects.toMatchObject({ status: 404 });
   });
 });
 
-describe("completeRelease", () => {
-  it("reports which files never made it into R2 and keeps the release as draft", async () => {
-    const db = createTestD1();
-    const bucket = createFakeR2();
-    seedApp(db);
-
-    const { release } = await upsertDraft(db, makeDraft());
-
-    await expect(completeRelease(db, bucket, "inkpoint", release.id)).rejects.toMatchObject({
-      code: "upload_incomplete",
+describe("completion and public lookup", () => {
+  it("keeps the entire release private while one upload is missing", async () => {
+    const f = fixture();
+    const { release } = await f.draft({ assets: [dmg, updater] });
+    await f.bucket.put(release.assets[0].objectKey, "partial");
+    await expect(f.complete(release.id)).rejects.toMatchObject({
       status: 400,
+      code: "upload_incomplete",
     });
-
-    const stored = await getRelease(db, "inkpoint", release.id);
-    expect(stored?.status).toBe("draft");
+    expect((await getRelease(f.db, "inkpoint", release.id))?.status).toBe("draft");
+    expect(await listPublishedReleases(f.db, "inkpoint")).toEqual([]);
+    expect(await listAppReleases(f.db, "inkpoint")).toMatchObject([
+      { status: "draft", assets: [] },
+    ]);
+    expect(await lookupVersionAsset(f.db, "inkpoint", "desktop", "1.2.3", dmg.fileName)).toEqual({
+      kind: "blocked",
+    });
+    expect(await lookupStableRelease(f.db, "inkpoint", "desktop")).toEqual({ kind: "missing" });
   });
 
-  it("publishes once every object exists and records the server-side size and checksum", async () => {
-    const db = createTestD1();
-    const bucket = createFakeR2();
-    seedApp(db);
-
-    const { release } = await upsertDraft(db, makeDraft());
-    await uploadToFakeR2(bucket, dmg.objectKey, "0123456789", "ab".repeat(32));
-
-    const published = await completeRelease(db, bucket, "inkpoint", release.id);
-
-    expect(published.status).toBe("published");
-    expect(published.publishedAt).toBeTruthy();
-    expect(published.assets[0]).toMatchObject({ sizeBytes: 10, sha256: "ab".repeat(32) });
-  });
-
-  it("keeps the client-provided checksum when R2 has none", async () => {
-    const db = createTestD1();
-    const bucket = createFakeR2();
-    seedApp(db);
-
-    const { release } = await upsertDraft(
-      db,
-      makeDraft({ assets: [{ ...dmg, sha256: "cd".repeat(32) }] }),
+  it("rejects a client checksum mismatch without publishing any assets", async () => {
+    const f = fixture();
+    const { release } = await f.draft({ assets: [dmg, { ...updater, sha256: "cd".repeat(32) }] });
+    await Promise.all(release.assets.map((asset) => f.bucket.put(asset.objectKey, "actual")));
+    await expect(f.complete(release.id)).rejects.toMatchObject({
+      status: 400,
+      code: "upload_incomplete",
+    });
+    expect([...f.bucket.objects.keys()].every((key) => key.startsWith("release-staging/"))).toBe(
+      true,
     );
-    await uploadToFakeR2(bucket, dmg.objectKey, "binary");
-
-    const published = await completeRelease(db, bucket, "inkpoint", release.id);
-    expect(published.assets[0].sha256).toBe("cd".repeat(32));
+    expect(await listPublishedReleases(f.db, "inkpoint")).toEqual([]);
   });
 
-  it("is idempotent so a retried CI step does not fail", async () => {
-    const db = createTestD1();
-    const bucket = createFakeR2();
-    seedApp(db);
-
-    const { release } = await upsertDraft(db, makeDraft());
-    await uploadToFakeR2(bucket, dmg.objectKey, "binary");
-    const first = await completeRelease(db, bucket, "inkpoint", release.id);
-    const second = await completeRelease(db, bucket, "inkpoint", release.id);
-
-    expect(second.publishedAt).toBe(first.publishedAt);
+  it("computes SHA-256 with no R2 checksum or client assertion and validates a correct client assertion", async () => {
+    const f = fixture();
+    const sha256 = createHash("sha256").update("binary").digest("hex");
+    const published = await f.ship({ assets: [dmg, { ...updater, sha256 }] });
+    expect(published.assets).toMatchObject([
+      { sizeBytes: 6, sha256 },
+      { sizeBytes: 6, sha256 },
+    ]);
   });
 
-  it("404s for a release that belongs to another app", async () => {
-    const db = createTestD1();
-    const bucket = createFakeR2();
-    seedApp(db);
-    seedApp(db, "otherapp");
-
-    const { release } = await upsertDraft(db, makeDraft());
-    await expect(completeRelease(db, bucket, "otherapp", release.id)).rejects.toMatchObject({
-      status: 404,
+  it("will not change immutable bytes after a staging overwrite and subsequent completion", async () => {
+    const f = fixture();
+    const { release } = await f.draft();
+    await f.bucket.put(release.assets[0].objectKey, "first body");
+    const first = await f.complete(release.id);
+    await f.bucket.put(release.assets[0].objectKey, "second body");
+    const second = await f.complete(release.id);
+    expect(second).toEqual(first);
+    expect(second.assets[0].objectKey).toMatch(/^release-objects\//);
+    expect(await (await f.bucket.get(second.assets[0].objectKey))!.text()).toBe("first body");
+    expect(await lookupVersionAsset(f.db, "inkpoint", "desktop", "1.2.3", dmg.fileName)).toEqual({
+      kind: "found",
+      asset: second.assets[0],
     });
   });
-});
 
-describe("yankRelease", () => {
-  it("hides the release from published listings without deleting it", async () => {
-    const db = createTestD1();
-    const bucket = createFakeR2();
-    seedApp(db);
+  it("uses the highest stable release and blocks missing files without picking older assets", async () => {
+    const f = fixture();
+    const newest = await f.ship({ version: "1.3.0" });
+    await f.ship({ version: "1.2.0", assets: [dmg, updater] });
+    await f.ship({ version: "1.4.0-beta.1", channel: "beta", assets: [updater] });
+    await f.draft({ version: "1.5.0", assets: [updater] });
+    expect(await lookupStableRelease(f.db, "inkpoint", "desktop")).toEqual({
+      kind: "found",
+      release: newest,
+    });
+    expect(await lookupStableAsset(f.db, "inkpoint", "desktop", updater.fileName)).toEqual({
+      kind: "blocked",
+    });
+    expect(await f.bucket.get("inkpoint/desktop/updater.json")).toBeNull();
 
-    const { release } = await upsertDraft(db, makeDraft());
-    await uploadToFakeR2(bucket, dmg.objectKey, "binary");
-    await completeRelease(db, bucket, "inkpoint", release.id);
-    expect(await listPublishedReleases(db, "inkpoint")).toHaveLength(1);
-
-    const yanked = await yankRelease(db, "inkpoint", release.id);
-    expect(yanked.status).toBe("yanked");
-    expect(await listPublishedReleases(db, "inkpoint")).toHaveLength(0);
-    // 记录仍可读取：已经发出去的下载链接不能因为撤回而 404。
-    expect(await getRelease(db, "inkpoint", release.id)).not.toBeNull();
-  });
-});
-
-describe("pointer assets", () => {
-  const updaterAsset = {
-    fileName: "updater.json",
-    objectKey: "inkpoint/desktop/0.21.2/updater.json",
-    platform: "other" as const,
-    arch: "none" as const,
-    contentType: "application/json",
-    isPrimary: false,
-  };
-
-  it("promotes updater.json to the stable key clients read", async () => {
-    const db = createTestD1();
-    const bucket = createFakeR2();
-    seedApp(db);
-
-    const { release } = await upsertDraft(db, makeDraft({ assets: [dmg, updaterAsset] }));
-    await uploadToFakeR2(bucket, dmg.objectKey, "binary");
-    await uploadToFakeR2(bucket, updaterAsset.objectKey, '{"version":"0.21.2"}');
-
-    await completeRelease(db, bucket, "inkpoint", release.id);
-
-    const pointer = await bucket.get("inkpoint/desktop/updater.json");
-    expect(pointer).not.toBeNull();
-    expect(await pointer!.text()).toBe('{"version":"0.21.2"}');
+    await yankRelease(f.db, "inkpoint", newest.id);
+    const recovered = await lookupStableAsset(f.db, "inkpoint", "desktop", updater.fileName);
+    expect(recovered).toMatchObject({ kind: "found", asset: { fileName: updater.fileName } });
+    if (recovered.kind !== "found") throw new Error("expected updater");
+    expect(recovered.asset.objectKey).toContain("1.2.0");
   });
 
-  it("never moves the pointer backwards when an older version is published later", async () => {
-    const db = createTestD1();
-    const bucket = createFakeR2();
-    seedApp(db);
+  it("does not resurrect a withdrawn release and disallows fallback to a stale pointer", async () => {
+    const f = fixture();
+    const published = await f.ship({ assets: [updater] });
+    await yankRelease(f.db, "inkpoint", published.id);
+    expect(await yankRelease(f.db, "inkpoint", published.id)).toMatchObject({ status: "yanked" });
+    expect(await listAppReleases(f.db, "inkpoint")).toMatchObject([
+      { status: "yanked", assets: [] },
+    ]);
+    expect(await getRelease(f.db, "inkpoint", published.id)).toMatchObject({ status: "yanked" });
+    await expect(f.complete(published.id)).rejects.toMatchObject({ status: 409 });
+    expect(await lookupStableRelease(f.db, "inkpoint", "desktop")).toEqual({ kind: "blocked" });
+    expect(
+      await lookupVersionAsset(f.db, "inkpoint", "desktop", "1.2.3", updater.fileName),
+    ).toEqual({ kind: "blocked" });
+    expect(
+      await lookupVersionAsset(f.db, "inkpoint", "desktop", "1.0.0", updater.fileName),
+    ).toEqual({ kind: "missing" });
+  });
 
-    const newest = await upsertDraft(db, makeDraft({ assets: [dmg, updaterAsset] }));
-    await uploadToFakeR2(bucket, dmg.objectKey, "binary");
-    await uploadToFakeR2(bucket, updaterAsset.objectKey, '{"version":"0.21.2"}');
-    await completeRelease(db, bucket, "inkpoint", newest.release.id);
+  it("compares prerelease identifiers numerically and picks a final stable version at the same core version", async () => {
+    const f = fixture();
+    const later = await f.ship({ version: "1.2.3-rc.10" });
+    await f.ship({ version: "1.2.3-rc.2" });
+    expect(await lookupStableRelease(f.db, "inkpoint", "desktop")).toEqual({
+      kind: "found",
+      release: later,
+    });
+    const final = await f.ship({ version: "1.2.3" });
+    expect(await lookupStableRelease(f.db, "inkpoint", "desktop")).toEqual({
+      kind: "found",
+      release: final,
+    });
+  });
 
-    const olderDmg = {
-      ...dmg,
-      fileName: "Inkpoint_0.20.9_aarch64.dmg",
-      objectKey: "inkpoint/desktop/0.20.9/Inkpoint_0.20.9_aarch64.dmg",
-    };
-    const olderUpdater = { ...updaterAsset, objectKey: "inkpoint/desktop/0.20.9/updater.json" };
-    const older = await upsertDraft(
-      db,
-      makeDraft({ version: "0.20.9", assets: [olderDmg, olderUpdater] }),
+  it("preserves old published IDs and requires old drafts to register again", async () => {
+    const f = fixture();
+    f.db.exec(
+      "INSERT INTO releases (id, app_id, version, category, channel, status, created_at, published_at) VALUES " +
+        "('old_published', 'inkpoint', '1.0.0', 'desktop', 'stable', 'published', '2026', '2026')," +
+        "('old_draft', 'inkpoint', '1.2.3', 'desktop', 'stable', 'draft', '2026', NULL)",
     );
-    await uploadToFakeR2(bucket, olderDmg.objectKey, "binary");
-    await uploadToFakeR2(bucket, olderUpdater.objectKey, '{"version":"0.20.9"}');
-    await completeRelease(db, bucket, "inkpoint", older.release.id);
+    expect(await f.complete("old_published")).toMatchObject({
+      id: "old_published",
+      status: "published",
+    });
+    await expect(f.complete("old_draft")).rejects.toMatchObject({ status: 409 });
+    const upgraded = await f.draft();
+    expect(upgraded.release.id).toMatch(/^old_draft\./);
+    expect(upgraded.created).toBe(false);
+    expect(await yankRelease(f.db, "inkpoint", "old_published")).toMatchObject({
+      id: "old_published",
+      status: "yanked",
+    });
+  });
 
-    const pointer = await bucket.get("inkpoint/desktop/updater.json");
-    expect(await pointer!.text()).toBe('{"version":"0.21.2"}');
+  it("propagates database errors instead of classifying them as missing", async () => {
+    const f = fixture();
+    f.db.exec("DROP TABLE release_assets");
+    await expect(lookupStableRelease(f.db, "inkpoint", "desktop")).rejects.toThrow("no such table");
+    await expect(
+      lookupVersionAsset(f.db, "inkpoint", "desktop", "1.2.3", dmg.fileName),
+    ).rejects.toThrow("no such table");
   });
 });

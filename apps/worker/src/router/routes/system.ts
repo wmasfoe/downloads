@@ -7,9 +7,10 @@
 
 import type { RouterContext } from "../context.ts";
 import { renderAppIndexHtml } from "../../portal.ts";
-import { getDb, listApps } from "../../records/apps.ts";
+import { getDb, LEGACY_APP_ID, listApps } from "../../records/apps.ts";
+import { clearReleaseCache } from "../../distribution/github-releases.ts";
 import { SUPPORTED_APPS } from "../config.ts";
-import { defaultPurgeUrls, purgeEdgeCache } from "../purge.ts";
+import { defaultPurgeUrls, distributionOrigins, purgeEdgeCache } from "../purge.ts";
 
 /**
  * 首页目录的应用列表：以注册表为准，注册表缺失或为空时退回内置常量。
@@ -23,12 +24,14 @@ async function listIndexApps(
   if (!db) return SUPPORTED_APPS;
   try {
     const apps = await listApps(db);
-    if (apps.length === 0) return SUPPORTED_APPS;
-    return apps.map((app) => ({
+    const registered = apps.map((app) => ({
       name: app.id,
       title: app.displayName,
       description: app.homepageUrl,
     }));
+    return registered.some((app) => app.name === LEGACY_APP_ID)
+      ? registered
+      : [...SUPPORTED_APPS, ...registered];
   } catch {
     return SUPPORTED_APPS;
   }
@@ -46,17 +49,12 @@ export async function handleSystemRoutes(context: RouterContext): Promise<Respon
       });
     }
 
-    if (env.PURGE_TOKEN) {
-      const authHeader = request.headers.get("Authorization");
-      const tokenHeader = request.headers.get("X-Purge-Token");
-      const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
-      const token = tokenHeader || bearer || url.searchParams.get("token");
-      if (token !== env.PURGE_TOKEN) {
-        return new Response(JSON.stringify({ error: "Unauthorized" }), {
-          status: 401,
-          headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
-        });
-      }
+    const authHeader = request.headers.get("Authorization");
+    const tokenHeader = request.headers.get("X-Purge-Token");
+    const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
+    const token = tokenHeader || bearer || url.searchParams.get("token");
+    if (!env.PURGE_TOKEN || token !== env.PURGE_TOKEN) {
+      return respond(Response.json({ error: "Unauthorized" }, { status: 401 }));
     }
 
     let purgeUrls: string[] = [];
@@ -70,22 +68,36 @@ export async function handleSystemRoutes(context: RouterContext): Promise<Respon
     }
 
     if (purgeUrls.length === 0) {
-      purgeUrls = defaultPurgeUrls(url.origin, defaultApp);
+      purgeUrls = defaultPurgeUrls(url.origin, LEGACY_APP_ID, defaultApp);
+    } else {
+      const origins = distributionOrigins(url.origin);
+      purgeUrls = purgeUrls.flatMap((value) => {
+        try {
+          const target = new URL(value);
+          if (!origins.has(target.origin) || target.username || target.password) return [];
+          return [...origins].map((origin) => `${origin}${target.pathname}${target.search}`);
+        } catch {
+          return [];
+        }
+      });
     }
 
+    clearReleaseCache();
     const purged = await purgeEdgeCache(cache, purgeUrls);
 
-    return new Response(
-      JSON.stringify({
-        success: true,
-        message: "Cache purged successfully",
-        purgedCount: purged.length,
-        purgedUrls: purged,
-      }),
-      {
-        status: 200,
-        headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
-      },
+    return respond(
+      new Response(
+        JSON.stringify({
+          success: true,
+          message: "Cache purged successfully",
+          purgedCount: purged.length,
+          purgedUrls: purged,
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
+        },
+      ),
     );
   }
 
@@ -103,48 +115,50 @@ export async function handleSystemRoutes(context: RouterContext): Promise<Respon
       );
     }
 
-    return new Response(
-      JSON.stringify(
-        {
-          name: "Inkpoint Global Distribution Gateway",
-          description:
-            "Cloudflare Worker & R2 Edge Distribution for Inkpoint and Multi-App Ecosystem",
-          repo: githubRepo,
-          routes: {
-            appIndex: "/",
-            appReleases: "/:app/",
-            versionFiles: "/:app/:version/",
-            versionDownload: "/:app/:version/:filename",
-            releasesPortal: "/releases",
-            releasesApi: "/api/:app/releases",
-            versionManifest: "/api/:app/version.json",
-            desktopUpdater: "/:app/desktop/updater.json",
-            desktopLatest: "/:app/desktop/:platform/latest",
-            androidLatest: "/:app/android/latest",
-            iosLatest: "/:app/ios/latest",
-            githubMirror: "/gh/:org/:repo/releases/download/:tag/:filename",
+    return respond(
+      new Response(
+        JSON.stringify(
+          {
+            name: "Inkpoint Global Distribution Gateway",
+            description:
+              "Cloudflare Worker & R2 Edge Distribution for Inkpoint and Multi-App Ecosystem",
+            repo: githubRepo,
+            routes: {
+              appIndex: "/",
+              appReleases: "/:app/",
+              versionFiles: "/:app/:version/",
+              versionDownload: "/:app/:version/:filename",
+              releasesPortal: "/releases",
+              releasesApi: "/api/:app/releases",
+              versionManifest: "/api/:app/version.json",
+              desktopUpdater: "/:app/desktop/updater.json",
+              desktopLatest: "/:app/desktop/:platform/latest",
+              androidLatest: "/:app/android/latest",
+              iosLatest: "/:app/ios/latest",
+              githubMirror: "/gh/:org/:repo/releases/download/:tag/:filename",
+            },
+            supportedPlatforms: [
+              "macos",
+              "macos-x64",
+              "windows",
+              "windows-arm64",
+              "linux",
+              "linux-arm64",
+              "linux-deb",
+              "linux-deb-arm64",
+              "android",
+            ],
           },
-          supportedPlatforms: [
-            "macos",
-            "macos-x64",
-            "windows",
-            "windows-arm64",
-            "linux",
-            "linux-arm64",
-            "linux-deb",
-            "linux-deb-arm64",
-            "android",
-          ],
+          null,
+          2,
+        ),
+        {
+          headers: {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": "*",
+          },
         },
-        null,
-        2,
       ),
-      {
-        headers: {
-          "Content-Type": "application/json",
-          "Access-Control-Allow-Origin": "*",
-        },
-      },
     );
   }
 

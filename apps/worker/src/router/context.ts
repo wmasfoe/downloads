@@ -1,14 +1,9 @@
-/**
- * @file context.ts
- * @description 请求上下文：URL/路径解析、应用与仓库默认值、边缘缓存读取、统一响应包装与下载统计闭包。
- *
- * 自 `handleRequest` 头部整体平移（行为不变）。各路由族只通过本上下文访问这些共享行为，
- * 避免各路由各自复制 CORS / Cache-Control / 统计逻辑而导致响应头与统计口径不一致。
- */
-
 import { inferDownloadEvent, recordDownload } from "../analytics.ts";
-import { getDb, knownAppIds } from "../records/apps.ts";
+import { getApp, getDb, isPublicAppId, knownAppIds, LEGACY_APP_ID } from "../records/apps.ts";
 import type { Env } from "../types.ts";
+import { getEdgeCache } from "./purge.ts";
+
+const LEGACY_CATALOG_CACHE = "public, max-age=60, s-maxage=600, stale-while-revalidate=86400";
 
 export interface RouterContext {
   readonly request: Request;
@@ -18,123 +13,107 @@ export interface RouterContext {
   readonly path: string;
   readonly defaultApp: string;
   readonly githubRepo: string;
-  /** 已解析的边缘缓存（运行环境无 `caches.default` 时为 `null`）。 */
   readonly cache: Cache | null;
-  /** 本地开发宿主（localhost / 127.0.0.1）：跳过缓存并强制 no-store，便于热更调试。 */
-  readonly isDevHost: boolean;
-  /** 统一响应包装：补 CORS、按环境与静态性设置 Cache-Control，并写入边缘缓存。 */
-  respond(response: Response, isStatic?: boolean): Response;
-  /** 非阻塞记录下载统计（仅 GET、仅已知应用、跳过 .sig/.sha256/.json）。 */
+  respond(response: Response): Response;
+  readApp(app: string, read: () => Promise<Response>): Promise<Response>;
   trackDownload(app: string, version: string, fileName: string): void;
 }
 
-/**
- * 建立请求上下文，并顺带完成一次边缘缓存命中检查。
- *
- * 缓存命中检查只对 GET/HEAD、非本地开发宿主、且客户端未带 no-cache 的请求生效
- * （大幅削减 Worker 计费与额度消耗）。
- */
-export async function createRouterContext(
+export function readError(error: string, status = 404): Response {
+  return Response.json({ error }, { status });
+}
+
+export function decodePathSegment(segment: string): string | null {
+  try {
+    const decoded = decodeURIComponent(segment);
+    if (
+      !decoded.trim() ||
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      Array.from(decoded).some((character) => {
+        const code = character.charCodeAt(0);
+        return code < 32 || code === 127;
+      })
+    ) {
+      return null;
+    }
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+export function createRouterContext(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
-): Promise<{ context: RouterContext; cachedResponse: Response | null }> {
+): RouterContext {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
-  const defaultApp = env.DEFAULT_APP || "inkpoint";
+  const defaultApp = env.DEFAULT_APP || LEGACY_APP_ID;
   const githubRepo = env.GITHUB_REPO || "wmasfoe/md-editor";
-  // 下载统计白名单以应用注册表为准：未注册的应用不写统计，避免任意路径刷出数据。
-  // 注册表不可用（本地无 D1 / 迁移未跑）时退回默认应用，保证既有统计链路不中断。
-  const analyticsApps = await loadAnalyticsApps(env, defaultApp);
-
-  /** 非阻塞记录下载统计（通过 ctx.waitUntil 异步执行，不影响响应延迟） */
-  function trackDownload(app: string, version: string, fileName: string): void {
-    const canonicalApp = app.trim().toLowerCase();
-    if (!ctx || request.method !== "GET" || !analyticsApps.has(canonicalApp)) return;
-    const lower = fileName.toLowerCase();
-    if (lower.endsWith(".sig") || lower.endsWith(".sha256") || lower.endsWith(".json")) {
-      return;
-    }
-    const event = inferDownloadEvent(request, canonicalApp, version, fileName);
-    ctx.waitUntil(recordDownload(ctx, env, request, event));
-  }
-
   const isDevHost = url.hostname === "localhost" || url.hostname === "127.0.0.1";
-  const clientBypassCache =
-    request.headers.get("Cache-Control")?.includes("no-cache") ||
-    request.headers.get("Pragma")?.includes("no-cache");
+  const db = getDb(env);
 
-  const cache =
-    typeof caches !== "undefined" && "default" in caches
-      ? (caches as unknown as { default: Cache }).default
-      : null;
-
-  let cachedResponse: Response | null = null;
-  if (
-    cache &&
-    !isDevHost &&
-    !clientBypassCache &&
-    (request.method === "GET" || request.method === "HEAD")
-  ) {
-    cachedResponse = (await cache.match(request)) ?? null;
+  function trackDownload(app: string, version: string, fileName: string): void {
+    if (!ctx || request.method !== "GET" || /\.(sig|sha256|json)$/i.test(fileName)) return;
+    ctx.waitUntil(
+      (async () => {
+        if (app !== LEGACY_APP_ID && !(await knownAppIds(db)).has(app)) return;
+        await recordDownload(
+          ctx,
+          env,
+          request,
+          inferDownloadEvent(request, app, version, fileName),
+        );
+      })().catch(() => undefined),
+    );
   }
 
-  function respond(response: Response, isStatic = false): Response {
-    if (!response.headers.has("Access-Control-Allow-Origin")) {
-      response.headers.set("Access-Control-Allow-Origin", "*");
-    }
-    if (isDevHost) {
-      response.headers.set("Cache-Control", "no-cache, no-store, must-revalidate");
-    } else if (!response.headers.has("Cache-Control")) {
-      if (isStatic) {
-        response.headers.set(
-          "Cache-Control",
-          "public, max-age=2592000, s-maxage=31536000, immutable",
-        );
-      } else {
-        response.headers.set(
-          "Cache-Control",
-          "public, max-age=60, s-maxage=600, stale-while-revalidate=86400",
-        );
-      }
-    }
-    if (
-      cache &&
-      ctx &&
-      !isDevHost &&
+  function respond(response: Response): Response {
+    const headers = new Headers(response.headers);
+    if (!headers.has("Access-Control-Allow-Origin"))
+      headers.set("Access-Control-Allow-Origin", "*");
+    const legacyCatalog =
+      !db &&
       response.ok &&
-      (request.method === "GET" || request.method === "HEAD")
-    ) {
-      ctx.waitUntil(cache.put(request, response.clone()));
+      (headers.get("Content-Type")?.startsWith("text/html") ||
+        path.startsWith(`/api/${LEGACY_APP_ID}/`));
+    headers.set("Cache-Control", legacyCatalog && !isDevHost ? LEGACY_CATALOG_CACHE : "no-store");
+    return new Response(request.method === "HEAD" ? null : response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
+
+  async function readApp(app: string, read: () => Promise<Response>): Promise<Response> {
+    if (!isPublicAppId(app)) return respond(readError("Application not found"));
+    try {
+      if (app !== LEGACY_APP_ID && (!db || !(await getApp(db, app)))) {
+        return respond(readError("Application not found"));
+      }
+      return respond(await read());
+    } catch {
+      return respond(readError("Download catalog unavailable", 503));
     }
-    return response;
   }
 
+  // Public downloads must check release state on every request, including version URLs.
+  // This also bypasses stale Cache API entries written by previous Worker versions.
   return {
-    context: {
-      request,
-      env,
-      ctx,
-      url,
-      path,
-      defaultApp,
-      githubRepo,
-      cache,
-      isDevHost,
-      respond,
-      trackDownload,
-    },
-    cachedResponse,
+    request,
+    env,
+    ctx,
+    url,
+    path,
+    defaultApp,
+    githubRepo,
+    cache: getEdgeCache(),
+    respond,
+    readApp,
+    trackDownload,
   };
-}
-
-/** 统计白名单：注册表优先，退化到默认应用。 */
-async function loadAnalyticsApps(env: Env, defaultApp: string): Promise<Set<string>> {
-  const fallback = new Set([defaultApp.toLowerCase()]);
-  try {
-    const ids = await knownAppIds(getDb(env));
-    return ids.size > 0 ? ids : fallback;
-  } catch {
-    return fallback;
-  }
 }

@@ -1,5 +1,12 @@
 import type { ReleaseInfo, ReleasesManifest } from "@inkpoint/downloads-contract";
-import { PUBLISHED_ANDROID_VERSION } from "./router/config.ts";
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
 
 /**
  * 极简目录索引样式：经典轻量 HTML 排版，自适应深色模式，无 emoji
@@ -206,34 +213,18 @@ export function renderAppDevicesHtml(
   manifest: ReleasesManifest,
   currentOrigin: string,
 ): string {
-  const desktopReleases = manifest.releases.filter(
-    (r) =>
-      r.category === "desktop" ||
-      r.assets.some(
-        (a) =>
-          a.platform.includes("macos") ||
-          a.platform.includes("windows") ||
-          a.platform.includes("linux"),
-      ),
-  );
+  const desktopReleases = manifest.releases.filter((release) => release.category === "desktop");
+  const androidReleases = manifest.releases.filter((release) => release.category === "android");
+  const iosReleases = manifest.releases.filter((release) => release.category === "ios");
+  const latestDesktop = desktopReleases.find((release) => release.isLatest);
+  const latestAndroid = androidReleases.find((release) => release.isLatest);
+  const latestIos = iosReleases.find((release) => release.isLatest);
 
-  const androidReleases = manifest.releases.filter(
-    (r) => r.category === "android" || r.assets.some((a) => a.platform === "android"),
-  );
-
-  const iosReleases = manifest.releases.filter(
-    (r) => r.category === "ios" || r.assets.some((a) => a.platform === "ios"),
-  );
-
-  const latestDesktopVersion =
-    manifest.latestDesktopVersion || desktopReleases[0]?.version || manifest.latestVersion;
-  const latestAndroidVersion =
-    manifest.latestAndroidVersion || androidReleases[0]?.version || PUBLISHED_ANDROID_VERSION;
-  const latestIosVersion = manifest.latestIosVersion || iosReleases[0]?.version || "-";
-
-  const latestDesktop = desktopReleases[0];
-  const latestAndroid = androidReleases[0];
-  const latestIos = iosReleases[0];
+  function latestLink(device: string, release: ReleaseInfo | undefined): string {
+    return release
+      ? `<a href="/${app}/${device}/${encodeURIComponent(release.version)}/">v${escapeHtml(release.version)}</a>`
+      : "-";
+  }
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -264,19 +255,19 @@ export function renderAppDevicesHtml(
           <td><a href="/${app}/desktop/">desktop/</a></td>
           <td class="date">${latestDesktop?.publishedAt.slice(0, 10) || "-"}</td>
           <td class="size">${desktopReleases.length}</td>
-          <td class="desc">Desktop 桌面端 (macOS, Windows, Linux) · 最新: <a href="/${app}/desktop/${latestDesktopVersion}/">v${latestDesktopVersion}</a></td>
+          <td class="desc">Desktop 桌面端 (macOS, Windows, Linux) · 最新: ${latestLink("desktop", latestDesktop)}</td>
         </tr>
         <tr>
           <td><a href="/${app}/android/">android/</a></td>
           <td class="date">${latestAndroid?.publishedAt.slice(0, 10) || "-"}</td>
           <td class="size">${androidReleases.length}</td>
-          <td class="desc">Android 移动端 (APK) · 最新: <a href="/${app}/android/${latestAndroidVersion}/">v${latestAndroidVersion}</a></td>
+          <td class="desc">Android 移动端 (APK) · 最新: ${latestLink("android", latestAndroid)}</td>
         </tr>
         <tr>
           <td><a href="/${app}/ios/">ios/</a></td>
           <td class="date">${latestIos?.publishedAt.slice(0, 10) || "-"}</td>
           <td class="size">${iosReleases.length}</td>
-          <td class="desc">iOS 移动端 (未签名 IPA · 自签安装) · 最新: <a href="/${app}/ios/${latestIosVersion}/">v${latestIosVersion}</a></td>
+          <td class="desc">iOS 移动端 (未签名 IPA · 自签安装) · 最新: ${latestLink("ios", latestIos)}</td>
         </tr>
       </tbody>
     </table>
@@ -296,9 +287,9 @@ export function renderAppDevicesHtml(
       <tbody>
         ${desktopReleases
           .map(
-            (r, idx) => `
+            (r) => `
         <tr>
-          <td><a href="/${app}/desktop/${r.version}/">${r.version}/</a>${idx === 0 ? " [Latest]" : ""}</td>
+          <td><a href="/${app}/desktop/${encodeURIComponent(r.version)}/">${escapeHtml(r.version)}/</a>${r.isLatest ? " [Latest]" : ""}</td>
           <td class="date">${r.publishedAt.slice(0, 10)}</td>
           <td class="size">${r.assets.length} files</td>
           <td class="desc">macOS (Apple Silicon / Intel), Windows (x64), Linux (AppImage)</td>
@@ -323,9 +314,9 @@ export function renderAppDevicesHtml(
       <tbody>
         ${androidReleases
           .map(
-            (r, idx) => `
+            (r) => `
         <tr>
-          <td><a href="/${app}/android/${r.version}/">${r.version}/</a>${idx === 0 ? " [Latest]" : ""}</td>
+          <td><a href="/${app}/android/${encodeURIComponent(r.version)}/">${escapeHtml(r.version)}/</a>${r.isLatest ? " [Latest]" : ""}</td>
           <td class="date">${r.publishedAt.slice(0, 10)}</td>
           <td class="size">${r.assets.length} files</td>
           <td class="desc">Android (APK)</td>
@@ -349,9 +340,9 @@ export function renderAppDevicesHtml(
       <tbody>
         ${iosReleases
           .map(
-            (r, idx) => `
+            (r) => `
         <tr>
-          <td><a href="/${app}/ios/${r.version}/">${r.version}/</a>${idx === 0 ? " [Latest]" : ""}</td>
+          <td><a href="/${app}/ios/${encodeURIComponent(r.version)}/">${escapeHtml(r.version)}/</a>${r.isLatest ? " [Latest]" : ""}</td>
           <td class="date">${r.publishedAt.slice(0, 10)}</td>
           <td class="size">${r.assets.length} files</td>
           <td class="desc">iOS (未签名 IPA · 需自签安装)</td>
@@ -384,23 +375,7 @@ export function renderDeviceVersionsHtml(
       ? "Android 移动端"
       : "Desktop 桌面端";
 
-  const releases = manifest.releases.filter((r) => {
-    if (isAndroid) {
-      return r.category === "android" || r.assets.some((a) => a.platform === "android");
-    }
-    if (isIos) {
-      return r.category === "ios" || r.assets.some((a) => a.platform === "ios");
-    }
-    return (
-      r.category === "desktop" ||
-      r.assets.some(
-        (a) =>
-          a.platform.includes("macos") ||
-          a.platform.includes("windows") ||
-          a.platform.includes("linux"),
-      )
-    );
-  });
+  const releases = manifest.releases.filter((release) => release.category === device);
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -428,9 +403,9 @@ export function renderDeviceVersionsHtml(
       <tbody>
         ${releases
           .map(
-            (r, idx) => `
+            (r) => `
         <tr>
-          <td><a href="/${app}/${device}/${r.version}/">${r.version}/</a>${idx === 0 ? " [Latest]" : ""}</td>
+          <td><a href="/${app}/${device}/${encodeURIComponent(r.version)}/">${escapeHtml(r.version)}/</a>${r.isLatest ? " [Latest]" : ""}</td>
           <td class="date">${r.publishedAt.slice(0, 10)}</td>
           <td class="size">${r.assets.length} files</td>
           <td class="desc">${isIos ? "iOS (未签名 IPA · 需自签安装)" : isAndroid ? "Android (APK)" : "macOS / Windows / Linux"}</td>
@@ -471,7 +446,7 @@ export function renderVersionFilesHtml(
   <p><a href="${parentUrl}">../ (Parent Directory)</a></p>
   <p class="desc">发布日期: ${release.publishedAt.slice(0, 10)}${release.isLatest ? " · [Latest]" : ""}${
     release.releaseNotesUrl
-      ? ` · <a href="${release.releaseNotesUrl}" target="_blank">Release Notes</a>`
+      ? ` · <a href="${escapeHtml(release.releaseNotesUrl)}" target="_blank">Release Notes</a>`
       : ""
   }</p>
   <div class="table-wrap">
@@ -490,7 +465,7 @@ export function renderVersionFilesHtml(
             const sourceTag = asset.isR2Cached ? "[R2 Edge]" : "[GitHub]";
             return `
         <tr>
-          <td><a href="${asset.downloadUrl}" download="${asset.fileName}">${asset.fileName}</a></td>
+          <td><a href="${escapeHtml(asset.downloadUrl)}" download="${escapeHtml(asset.fileName)}">${escapeHtml(asset.fileName)}</a></td>
           <td class="date">${release.publishedAt.slice(0, 10)}</td>
           <td class="size">${asset.formattedSize}</td>
           <td class="desc">${asset.platformLabel || asset.platform} ${sourceTag}</td>

@@ -15,6 +15,8 @@ compatibility_date = "2024-09-01"
 GITHUB_REPO = "wmasfoe/md-editor"
 DEFAULT_APP = "inkpoint"
 PUBLIC_DOMAIN = "download.jiaqi.im"
+# 仅在新域签名清单对已上传并完成同源验签后启用，见 docs/inkpoint-distribution-migration.md。
+# AI_RUNTIME_NEW_DOMAIN_MANIFEST_REVISION = "runtime-release-r1"
 # 必须与下面的 bucket_name 一致：预签名 URL 由 S3 兼容 API 生成，Worker binding 里拿不到桶名。
 R2_BUCKET_NAME = "inkpoint-releases"
 # 预签名有效期（秒）。默认 1 小时；CI 上传超时后可以重新登记换取新地址。

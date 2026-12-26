@@ -31,6 +31,11 @@ jobs:
 
       - run: pnpm test
 
+      - name: Bundle Worker locally
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: pnpm --filter @inkpoint/downloads-worker exec wrangler deploy --dry-run --outdir "$RUNNER_TEMP/downloads-worker"
+
       - run: pnpm lint
 
       # action 执行的是提交进仓库的单文件产物，必须保证它与源码同步。

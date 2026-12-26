@@ -1,26 +1,23 @@
 /**
  * @file releases.ts
- * @description 发布记录读写：登记草稿 → 校验对象已落盘 → 提交为上架。
- *
- * 状态机只有三种：`draft`（已登记、文件可能还没传完）、`published`（对外可见）、
- * `yanked`（已撤回，前端不再展示，但下载地址仍可解析，避免已发出去的链接变 404）。
- * 所有状态迁移都在这一层完成，路由只负责鉴权与载荷校验。
+ * @description Draft generations, immutable artifact publication and public record lookup.
  */
 
 import type {
   AssetArch,
+  ReleaseAssetRecord,
   ReleaseCategory,
   ReleaseChannel,
   ReleasePlatform,
   ReleaseRecord,
 } from "@inkpoint/downloads-contract";
-import { compareSemver } from "../releases/semver.ts";
+import { compareStableChannelVersions } from "../releases/semver.ts";
 import type { AssetRow, ReleaseRow } from "./db.ts";
 import { RecordError, newId, toReleaseRecord } from "./db.ts";
+import { releaseStagingKey } from "./presign.ts";
 
 export interface CreateReleaseAssetInput {
   fileName: string;
-  objectKey: string;
   platform: ReleasePlatform;
   arch: AssetArch;
   contentType: string;
@@ -44,24 +41,70 @@ export interface UpsertDraftResult {
   created: boolean;
 }
 
-async function loadAssets(db: D1Database, releaseIds: string[]): Promise<Map<string, AssetRow[]>> {
-  const byRelease = new Map<string, AssetRow[]>();
-  if (releaseIds.length === 0) return byRelease;
+interface GenerationRow extends ReleaseRow {
+  public_id: string | null;
+  draft_fingerprint: string | null;
+}
 
-  const placeholders = releaseIds.map(() => "?").join(", ");
+interface StoredAsset extends AssetRow {
+  expected_sha256: string | null;
+}
+
+type JoinedRelease = GenerationRow & Omit<StoredAsset, "created_at"> & { asset_created_at: string };
+type ReleaseWithAssets = { row: GenerationRow; assets: StoredAsset[] };
+type WorkerDigestStream = typeof DigestStream;
+
+const RELEASE_WITH_ASSETS = `
+  SELECT r.*, a.release_id, a.file_name, a.object_key, a.platform, a.arch,
+         a.content_type, a.size_bytes, a.sha256, a.is_primary, a.expected_sha256,
+         a.created_at AS asset_created_at
+  FROM releases r
+  LEFT JOIN release_assets a ON a.release_id = r.id
+`;
+
+async function queryReleases(
+  db: D1Database,
+  statement: string,
+  args: string[],
+): Promise<ReleaseWithAssets[]> {
   const { results } = await db
-    .prepare(
-      `SELECT * FROM release_assets WHERE release_id IN (${placeholders}) ORDER BY file_name ASC`,
-    )
-    .bind(...releaseIds)
-    .all<AssetRow>();
-
+    .prepare(RELEASE_WITH_ASSETS + statement + " ORDER BY r.published_at DESC, r.id, a.file_name")
+    .bind(...args)
+    .all<JoinedRelease>();
+  const releases = new Map<string, ReleaseWithAssets>();
   for (const row of results ?? []) {
-    const list = byRelease.get(row.release_id) ?? [];
-    list.push(row);
-    byRelease.set(row.release_id, list);
+    let release = releases.get(row.id);
+    if (!release) {
+      release = { row, assets: [] };
+      releases.set(row.id, release);
+    }
+    if (row.file_name !== null) {
+      release.assets.push({ ...row, created_at: row.asset_created_at });
+    }
   }
-  return byRelease;
+  return [...releases.values()];
+}
+
+function serialize({ row, assets }: ReleaseWithAssets): ReleaseRecord {
+  return toReleaseRecord({ ...row, id: row.public_id ?? row.id }, assets);
+}
+
+function conflict(message: string): RecordError {
+  return new RecordError(message, { status: 409, code: "conflict" });
+}
+
+async function getReleaseGeneration(
+  db: D1Database,
+  app: string,
+  releaseId: string,
+): Promise<ReleaseWithAssets | null> {
+  // New IDs encode the stable row ID followed by the opaque generation. Old IDs have no suffix.
+  const [id] = releaseId.split(".", 1);
+  const [release] = await queryReleases(db, "WHERE r.app_id = ? AND r.id = ?", [app, id]);
+  if (release && (release.row.public_id ?? release.row.id) !== releaseId) {
+    throw conflict("release ID no longer identifies the current upload generation");
+  }
+  return release ?? null;
 }
 
 export async function getRelease(
@@ -69,260 +112,298 @@ export async function getRelease(
   app: string,
   releaseId: string,
 ): Promise<ReleaseRecord | null> {
-  const row = await db
-    .prepare("SELECT * FROM releases WHERE id = ? AND app_id = ?")
-    .bind(releaseId, app)
-    .first<ReleaseRow>();
-  if (!row) return null;
-
-  const assets = (await loadAssets(db, [row.id])).get(row.id) ?? [];
-  return toReleaseRecord(row, assets);
+  const release = await getReleaseGeneration(db, app, releaseId);
+  return release ? serialize(release) : null;
 }
 
-/**
- * 登记一次发布。
- *
- * 幂等性：同一 (app, version, category, channel) 重复调用会复用同一个草稿并刷新文件清单，
- * 这样 CI 重跑、预签名过期后重试都不需要人工清理半成品。已发布的版本返回 409——
- * 覆盖已上架版本会让线上用户的更新链路指向一个内容不同的包。
- */
+function hex(buffer: ArrayBuffer): string {
+  return Array.from(new Uint8Array(buffer), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function storeDraft(
+  db: D1Database,
+  input: UpsertDraftInput,
+  existing: GenerationRow | undefined,
+  metadata: { notes: string | null; releaseNotesUrl: string | null; tagName: string | null },
+  fingerprint: string,
+): Promise<UpsertDraftResult | null> {
+  const id = existing?.id ?? newId("rel");
+  const publicId = id + "." + newId("gen");
+  const now = new Date().toISOString();
+  const update = existing
+    ? db
+        .prepare(
+          "UPDATE releases SET public_id = ?, draft_fingerprint = ?, notes = ?, release_notes_url = ?, tag_name = ?" +
+            " WHERE id = ? AND status = 'draft' AND public_id IS ?",
+        )
+        .bind(
+          publicId,
+          fingerprint,
+          metadata.notes,
+          metadata.releaseNotesUrl,
+          metadata.tagName,
+          id,
+          existing.public_id,
+        )
+    : db
+        .prepare(
+          "INSERT INTO releases (id, public_id, draft_fingerprint, app_id, version, category, channel, status, notes, release_notes_url, tag_name, created_at)" +
+            " SELECT ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?" +
+            " WHERE NOT EXISTS (SELECT 1 FROM releases WHERE app_id = ? AND category = ? AND version = ?)",
+        )
+        .bind(
+          id,
+          publicId,
+          fingerprint,
+          input.app,
+          input.version,
+          input.category,
+          input.channel,
+          metadata.notes,
+          metadata.releaseNotesUrl,
+          metadata.tagName,
+          now,
+          input.app,
+          input.category,
+          input.version,
+        );
+  const replaceAssets = db
+    .prepare(
+      "DELETE FROM release_assets WHERE release_id = ? AND EXISTS (SELECT 1 FROM releases WHERE id = ? AND public_id = ?)",
+    )
+    .bind(id, id, publicId);
+  const addAsset = db.prepare(
+    "INSERT INTO release_assets (release_id, file_name, object_key, platform, arch, content_type, size_bytes, expected_sha256, is_primary, created_at)" +
+      " SELECT ?, ?, ?, ?, ?, ?, 0, ?, ?, ? WHERE EXISTS (SELECT 1 FROM releases WHERE id = ? AND public_id = ?)",
+  );
+  // The transaction gives the winning generation exclusive ownership of its asset list.
+  const [result] = await db.batch([
+    update,
+    replaceAssets,
+    ...input.assets.map((asset) =>
+      addAsset.bind(
+        id,
+        asset.fileName,
+        releaseStagingKey(input, publicId, asset.fileName),
+        asset.platform,
+        asset.arch,
+        asset.contentType,
+        asset.sha256 ?? null,
+        asset.isPrimary ? 1 : 0,
+        now,
+        id,
+        publicId,
+      ),
+    ),
+  ]);
+  if (result.meta.changes === 0) return null;
+
+  const stored = await getReleaseGeneration(db, input.app, publicId);
+  if (!stored || stored.row.status !== "draft") {
+    throw conflict("release left draft status before upload URLs could be issued");
+  }
+  return { release: serialize(stored), created: !existing };
+}
+
+/** Repeat the same draft request without invalidating active uploads; changed inputs open a new generation. */
 export async function upsertDraft(
   db: D1Database,
   input: UpsertDraftInput,
 ): Promise<UpsertDraftResult> {
-  const existing = await db
-    .prepare(
-      `SELECT * FROM releases
-       WHERE app_id = ? AND version = ? AND category = ? AND channel = ?`,
-    )
-    .bind(input.app, input.version, input.category, input.channel)
-    .first<ReleaseRow>();
+  // Canonical fields and ordering make a retry independent of client file ordering.
+  const assets = input.assets
+    .map(({ fileName, platform, arch, contentType, isPrimary, sha256 }) => ({
+      fileName,
+      platform,
+      arch,
+      contentType,
+      isPrimary,
+      sha256,
+    }))
+    .toSorted((a, b) => (a.fileName < b.fileName ? -1 : a.fileName > b.fileName ? 1 : 0));
 
-  if (existing && existing.status !== "draft") {
-    throw new RecordError(
-      `release ${input.app}@${input.version} (${input.category}/${input.channel}) is already ${existing.status}; bump the version or yank it first`,
-      { status: 409, code: "conflict" },
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const rows = await queryReleases(
+      db,
+      "WHERE r.app_id = ? AND r.category = ? AND r.version = ?",
+      [input.app, input.category, input.version],
     );
+    if (rows.some(({ row }) => row.channel !== input.channel)) {
+      throw conflict("a different channel already owns the public version URL");
+    }
+
+    const existing = rows[0];
+    if (existing && existing.row.status !== "draft") {
+      throw conflict("release is already " + existing.row.status + "; publish a new version");
+    }
+
+    const metadata = {
+      notes: input.notes ?? existing?.row.notes ?? null,
+      releaseNotesUrl: input.releaseNotesUrl ?? existing?.row.release_notes_url ?? null,
+      tagName: input.tagName ?? existing?.row.tag_name ?? null,
+    };
+    const fingerprint = hex(
+      await crypto.subtle.digest(
+        "SHA-256",
+        new TextEncoder().encode(JSON.stringify({ metadata, assets })),
+      ),
+    );
+    if (existing?.row.draft_fingerprint === fingerprint) {
+      return { release: serialize(existing), created: false };
+    }
+
+    const result = await storeDraft(db, { ...input, assets }, existing?.row, metadata, fingerprint);
+    if (result) return result;
   }
+  throw conflict("release changed during registration; retry the request");
+}
 
-  const now = new Date().toISOString();
-  const releaseId = existing?.id ?? newId("rel");
+function incomplete(message: string): RecordError {
+  return new RecordError(message, { status: 400, code: "upload_incomplete" });
+}
 
-  const statements = [
-    existing
-      ? db
-          .prepare(
-            `UPDATE releases
-             SET notes = COALESCE(?, notes),
-                 release_notes_url = COALESCE(?, release_notes_url),
-                 tag_name = COALESCE(?, tag_name)
-             WHERE id = ?`,
-          )
-          .bind(
-            input.notes ?? null,
-            input.releaseNotesUrl ?? null,
-            input.tagName ?? null,
-            releaseId,
-          )
-      : db
-          .prepare(
-            `INSERT INTO releases
-               (id, app_id, version, category, channel, status, tag_name, release_notes_url, notes, created_at)
-             VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?)`,
-          )
-          .bind(
-            releaseId,
-            input.app,
-            input.version,
-            input.category,
-            input.channel,
-            input.tagName ?? null,
-            input.releaseNotesUrl ?? null,
-            input.notes ?? null,
-            now,
-          ),
-  ];
-
-  // 重试时文件集合可能变化：先清掉本次不再上传的旧行，否则提交阶段会因为
-  // 「记录里有、R2 里没有」的文件而永远失败。
-  const keep = input.assets.map((asset) => asset.fileName);
-  statements.push(
-    keep.length > 0
-      ? db
-          .prepare(
-            `DELETE FROM release_assets
-             WHERE release_id = ? AND file_name NOT IN (${keep.map(() => "?").join(", ")})`,
-          )
-          .bind(releaseId, ...keep)
-      : db.prepare("DELETE FROM release_assets WHERE release_id = ?").bind(releaseId),
+async function copyVerifiedArtifact(
+  bucket: R2Bucket,
+  asset: StoredAsset,
+  source: R2ObjectBody,
+  key: string,
+): Promise<{ key: string; size: number; sha256: string }> {
+  // Both destinations consume each chunk before the next read, keeping memory bounded even if R2 is slow.
+  const transfer = new FixedLengthStream(source.size);
+  const output = transfer.writable.getWriter();
+  const { DigestStream } = crypto as Crypto & { DigestStream: WorkerDigestStream };
+  const digest = new DigestStream("SHA-256");
+  const checksum = digest.getWriter();
+  const abort = new AbortController();
+  const pump = source.body.pipeTo(
+    new WritableStream<Uint8Array>({
+      async write(chunk) {
+        await Promise.all([output.write(chunk), checksum.write(chunk)]);
+      },
+      async close() {
+        await Promise.all([output.close(), checksum.close()]);
+      },
+      async abort(reason) {
+        await Promise.allSettled([output.abort(reason), checksum.abort(reason)]);
+      },
+    }),
+    { signal: abort.signal },
   );
 
-  for (const asset of input.assets) {
-    statements.push(
-      db
-        .prepare(
-          `INSERT INTO release_assets
-             (release_id, file_name, object_key, platform, arch, content_type, size_bytes, sha256, is_primary, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
-           ON CONFLICT (release_id, file_name) DO UPDATE SET
-             object_key = excluded.object_key,
-             platform = excluded.platform,
-             arch = excluded.arch,
-             content_type = excluded.content_type,
-             sha256 = excluded.sha256,
-             is_primary = excluded.is_primary`,
-        )
-        .bind(
-          releaseId,
-          asset.fileName,
-          asset.objectKey,
-          asset.platform,
-          asset.arch,
-          asset.contentType,
-          asset.sha256 ?? null,
-          asset.isPrimary ? 1 : 0,
-          now,
-        ),
-    );
+  const put = bucket.put(key, transfer.readable, {
+    httpMetadata: { contentType: asset.content_type },
+  });
+  let copied: R2Object;
+  let actual: ArrayBuffer;
+  try {
+    [copied, actual] = await Promise.all([put, digest.digest, pump]);
+  } catch (error) {
+    abort.abort(error);
+    await Promise.allSettled([
+      transfer.readable.cancel(error),
+      output.abort(error),
+      checksum.abort(error),
+      pump,
+      put,
+    ]);
+    throw error;
   }
 
-  await db.batch(statements);
-
-  const assets = (await loadAssets(db, [releaseId])).get(releaseId) ?? [];
-  const row = await db
-    .prepare("SELECT * FROM releases WHERE id = ?")
-    .bind(releaseId)
-    .first<ReleaseRow>();
-  if (!row) throw new Error(`release ${releaseId} disappeared right after upsert`);
-
-  return { release: toReleaseRecord(row, assets), created: !existing };
+  const sha256 = hex(actual);
+  if (
+    copied.size !== source.size ||
+    (source.checksums?.sha256 && hex(source.checksums.sha256) !== sha256) ||
+    (asset.expected_sha256 && asset.expected_sha256 !== sha256)
+  ) {
+    throw incomplete("upload verification failed for " + asset.file_name);
+  }
+  return { key, size: copied.size, sha256 };
 }
 
-/** R2 的 checksum 是 ArrayBuffer，转成小写 hex 才能与客户端计算的 sha256 对齐。 */
-function toHex(buffer: ArrayBuffer | undefined): string | undefined {
-  if (!buffer) return undefined;
-  return Array.from(new Uint8Array(buffer))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+function immutableKey(row: GenerationRow, attempt: string, fileName: string): string {
+  return [
+    "release-objects",
+    row.app_id,
+    row.category,
+    row.channel,
+    row.version,
+    row.public_id,
+    attempt,
+    fileName,
+  ].join("/");
 }
 
-/**
- * 提交发布：确认每个文件都真的落在 R2 上，再把版本置为对外可见。
- *
- * 这一步是「预签名直传」的安全边界：客户端可以拿着 URL 什么都不传，
- * 因此只有 R2 里的对象存在才算发布成功，避免清单指向空对象。
- */
 export async function completeRelease(
   db: D1Database,
   bucket: R2Bucket,
   app: string,
   releaseId: string,
 ): Promise<ReleaseRecord> {
-  const row = await db
-    .prepare("SELECT * FROM releases WHERE id = ? AND app_id = ?")
-    .bind(releaseId, app)
-    .first<ReleaseRow>();
-  if (!row) {
-    throw new RecordError(`release ${releaseId} not found for app ${app}`, {
+  const release = await getReleaseGeneration(db, app, releaseId);
+  if (!release) {
+    throw new RecordError("release " + releaseId + " not found for app " + app, {
       status: 404,
       code: "not_found",
     });
   }
 
-  const assets = (await loadAssets(db, [row.id])).get(row.id) ?? [];
-  if (assets.length === 0) {
-    throw new RecordError(`release ${releaseId} has no assets to publish`, {
-      status: 400,
-      code: "invalid_request",
-    });
-  }
+  const { row, assets } = release;
+  if (row.status === "published") return serialize(release);
+  if (row.status === "yanked") throw conflict("release was yanked");
+  if (!row.public_id) throw conflict("legacy draft must be registered again before completing");
+  if (assets.length === 0) throw incomplete("release has no assets to publish");
 
-  // 已完成提交的重复调用直接返回当前状态，保证 CI 重试安全。
-  if (row.status !== "draft") {
-    return toReleaseRecord(row, assets);
-  }
-
-  const missing: string[] = [];
+  const attempt = newId("copy");
+  const keys = assets.map((asset) => immutableKey(row, attempt, asset.file_name));
   const updates: D1PreparedStatement[] = [];
-
-  for (const asset of assets) {
-    const object = await bucket.head(asset.object_key);
-    if (!object) {
-      missing.push(asset.file_name);
-      continue;
+  const attemptedKeys: string[] = [];
+  const cleanup = async () => {
+    if (attemptedKeys.length > 0) await bucket.delete(attemptedKeys).catch(() => undefined);
+  };
+  try {
+    const missing: string[] = [];
+    for (const asset of assets) {
+      if (!(await bucket.head(asset.object_key))) missing.push(asset.file_name);
     }
+    if (missing.length > 0) throw incomplete("upload incomplete: missing " + missing.join(", "));
 
-    const checksum = toHex(object.checksums?.sha256) ?? asset.sha256 ?? null;
-    updates.push(
-      db
-        .prepare(
-          "UPDATE release_assets SET size_bytes = ?, sha256 = ? WHERE release_id = ? AND file_name = ?",
-        )
-        .bind(object.size, checksum, row.id, asset.file_name),
-    );
+    for (const [index, asset] of assets.entries()) {
+      const source = await bucket.get(asset.object_key);
+      if (!source) throw incomplete("upload incomplete: missing " + asset.file_name);
+      const key = keys[index];
+      attemptedKeys.push(key);
+      const copied = await copyVerifiedArtifact(bucket, asset, source, key);
+      updates.push(
+        db
+          .prepare(
+            "UPDATE release_assets SET object_key = ?, size_bytes = ?, sha256 = ?" +
+              " WHERE release_id = ? AND file_name = ? AND EXISTS (" +
+              " SELECT 1 FROM releases WHERE id = ? AND status = 'draft' AND public_id = ?)",
+          )
+          .bind(copied.key, copied.size, copied.sha256, row.id, asset.file_name, row.id, releaseId),
+      );
+    }
+  } catch (error) {
+    await cleanup();
+    const latest = await getReleaseGeneration(db, app, releaseId);
+    if (latest?.row.status === "published") return serialize(latest);
+    if (latest?.row.status === "yanked") throw conflict("release was yanked");
+    throw error;
   }
 
-  if (missing.length > 0) {
-    throw new RecordError(
-      `upload incomplete: ${missing.join(", ")} not found in R2 (re-run the upload step)`,
-      { status: 400, code: "upload_incomplete" },
-    );
-  }
-
-  const publishedAt = new Date().toISOString();
   updates.push(
     db
-      .prepare(`UPDATE releases SET status = 'published', published_at = ? WHERE id = ?`)
-      .bind(publishedAt, row.id),
+      .prepare(
+        "UPDATE releases SET status = 'published', published_at = ? WHERE id = ? AND status = 'draft' AND public_id = ?",
+      )
+      .bind(new Date().toISOString(), row.id, releaseId),
   );
-  await db.batch(updates);
-
-  const refreshed = (await loadAssets(db, [row.id])).get(row.id) ?? [];
-  await promotePointerAssets(db, bucket, row.app_id, row.id, row.category, row.channel, refreshed);
-  return toReleaseRecord({ ...row, status: "published", published_at: publishedAt }, refreshed);
-}
-
-/**
- * 需要「固定地址」的附属文件：Tauri 自动更新清单与一键安装脚本。
- *
- * 客户端与用户手里的是不带版本号的地址（`/<app>/desktop/updater.json`、
- * `/<app>/desktop/install.sh`），而发布产物本身是版本化归档的。提交发布时把最新
- * 稳定版里的这几个文件复制到固定键上，固定地址因此永远指向当前线上版本。
- */
-const POINTER_ASSETS: Record<string, string> = {
-  "updater.json": "desktop/updater.json",
-  "install.sh": "desktop/install.sh",
-  "install.ps1": "desktop/install.ps1",
-};
-
-async function promotePointerAssets(
-  db: D1Database,
-  bucket: R2Bucket,
-  app: string,
-  releaseId: string,
-  category: ReleaseCategory,
-  channel: ReleaseChannel,
-  assets: AssetRow[],
-): Promise<void> {
-  const pointers = assets.filter((asset) => POINTER_ASSETS[asset.file_name]);
-  if (pointers.length === 0) return;
-
-  // 只有「当前最新的稳定版」才配覆盖固定地址：补发一个旧版本不能把线上更新清单改回去。
-  const newest = (await listPublishedReleases(db, app))
-    .filter((record) => record.category === category && record.channel === "stable")
-    .toSorted((a, b) => compareSemver(a.version, b.version))
-    .at(-1);
-  if (newest?.id !== releaseId) return;
-
-  for (const asset of pointers) {
-    const source = await bucket.get(asset.object_key);
-    if (!source) continue;
-    // 固定地址的文件都很小（清卐几 KB、脚本几十 KB），直接取全量比流转发更省心。
-    const body = await source.arrayBuffer();
-    await bucket.put(`${app}/${POINTER_ASSETS[asset.file_name]}`, body, {
-      httpMetadata: { contentType: asset.content_type },
-    });
-  }
+  // A failed/unknown D1 outcome must never delete a potentially committed immutable object.
+  const result = (await db.batch(updates)).at(-1);
+  if (result?.meta.changes === 0) await cleanup();
+  const latest = await getReleaseGeneration(db, app, releaseId);
+  if (latest?.row.status === "published") return serialize(latest);
+  throw conflict("release changed or was yanked during publication");
 }
 
 export async function yankRelease(
@@ -330,40 +411,94 @@ export async function yankRelease(
   app: string,
   releaseId: string,
 ): Promise<ReleaseRecord> {
-  const row = await db
-    .prepare("SELECT * FROM releases WHERE id = ? AND app_id = ?")
-    .bind(releaseId, app)
-    .first<ReleaseRow>();
-  if (!row) {
-    throw new RecordError(`release ${releaseId} not found for app ${app}`, {
+  const release = await getReleaseGeneration(db, app, releaseId);
+  if (!release) {
+    throw new RecordError("release " + releaseId + " not found for app " + app, {
       status: 404,
       code: "not_found",
     });
   }
 
-  if (row.status !== "yanked") {
-    await db.prepare("UPDATE releases SET status = 'yanked' WHERE id = ?").bind(row.id).run();
-  }
-
-  const assets = (await loadAssets(db, [row.id])).get(row.id) ?? [];
-  return toReleaseRecord({ ...row, status: "yanked" }, assets);
+  await db
+    .prepare(
+      "UPDATE releases SET status = 'yanked' WHERE id = ? AND status <> 'yanked' AND public_id IS ?",
+    )
+    .bind(release.row.id, release.row.public_id)
+    .run();
+  const current = await getReleaseGeneration(db, app, releaseId);
+  if (current?.row.status !== "yanked") throw conflict("release changed during withdrawal");
+  return serialize(current);
 }
 
-/** 某应用已上架的全部版本（含 assets），按发布时间倒序。 */
 export async function listPublishedReleases(db: D1Database, app: string): Promise<ReleaseRecord[]> {
-  const { results } = await db
-    .prepare(
-      `SELECT * FROM releases
-       WHERE app_id = ? AND status = 'published'
-       ORDER BY published_at DESC`,
-    )
-    .bind(app)
-    .all<ReleaseRow>();
-
-  const rows = results ?? [];
-  const assets = await loadAssets(
-    db,
-    rows.map((row) => row.id),
+  return (await queryReleases(db, "WHERE r.app_id = ? AND r.status = 'published'", [app])).map(
+    serialize,
   );
-  return rows.map((row) => toReleaseRecord(row, assets.get(row.id) ?? []));
+}
+
+export async function listAppReleases(db: D1Database, app: string): Promise<ReleaseRecord[]> {
+  return (await queryReleases(db, "WHERE r.app_id = ?", [app])).map((record) =>
+    serialize({ ...record, assets: record.row.status === "published" ? record.assets : [] }),
+  );
+}
+
+type NoPublicMatch = { kind: "missing" } | { kind: "blocked" };
+type AssetLookup = { kind: "found"; asset: ReleaseAssetRecord } | NoPublicMatch;
+type StableLookup = { kind: "found"; release: ReleaseRecord } | NoPublicMatch;
+
+export async function lookupVersionAsset(
+  db: D1Database,
+  app: string,
+  category: ReleaseCategory,
+  version: string,
+  fileName: string,
+): Promise<AssetLookup> {
+  const records = await queryReleases(
+    db,
+    "WHERE r.app_id = ? AND r.category = ? AND r.version = ?",
+    [app, category, version],
+  );
+  if (records.length === 0) return { kind: "missing" };
+  // Older databases may contain both channels for this URL. Stable has priority even after withdrawal.
+  const record = records.find(({ row }) => row.channel === "stable") ?? records[0];
+  const asset =
+    record.row.status === "published" &&
+    serialize(record).assets.find((item) => item.fileName === fileName);
+  return asset ? { kind: "found", asset } : { kind: "blocked" };
+}
+
+export async function lookupStableRelease(
+  db: D1Database,
+  app: string,
+  category: ReleaseCategory,
+): Promise<StableLookup> {
+  // Select release state and assets from the same D1 snapshot during publish or yank.
+  const records = await queryReleases(
+    db,
+    "WHERE r.app_id = ? AND r.category = ? AND r.channel = 'stable' " +
+      "AND (r.status = 'published' OR r.published_at IS NOT NULL)",
+    [app, category],
+  );
+  if (!records.length) return { kind: "missing" };
+  const current = records
+    .filter(({ row }) => row.status === "published")
+    .toSorted(
+      ({ row: a }, { row: b }) =>
+        compareStableChannelVersions(b.version, a.version) ||
+        b.created_at.localeCompare(a.created_at) ||
+        b.id.localeCompare(a.id),
+    )[0];
+  return current ? { kind: "found", release: serialize(current) } : { kind: "blocked" };
+}
+
+export async function lookupStableAsset(
+  db: D1Database,
+  app: string,
+  category: ReleaseCategory,
+  fileName: string,
+): Promise<AssetLookup> {
+  const selected = await lookupStableRelease(db, app, category);
+  if (selected.kind !== "found") return selected;
+  const asset = selected.release.assets.find((item) => item.fileName === fileName);
+  return asset ? { kind: "found", asset } : { kind: "blocked" };
 }

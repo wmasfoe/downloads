@@ -2,14 +2,14 @@ import { describe, expect, it } from "vitest";
 import { handleRequest } from "../src/router.ts";
 import type { Env } from "../src/types.ts";
 import { createTestD1 } from "./support/d1.ts";
-import { createFakeR2 } from "./support/r2.ts";
+import { createPublicationR2 } from "./support/publication-r2.ts";
 
 const ADMIN_TOKEN = "admin-token-for-tests";
 
 function createEnv(overrides: Partial<Env> = {}): Env {
   return {
     DOWNLOAD_ANALYTICS: createTestD1(),
-    RELEASE_BUCKET: createFakeR2(),
+    RELEASE_BUCKET: createPublicationR2(),
     DEFAULT_APP: "inkpoint",
     R2_ACCOUNT_ID: "acc123",
     R2_ACCESS_KEY_ID: "key123",
@@ -78,6 +78,61 @@ describe("admin API", () => {
 });
 
 describe("publish API", () => {
+  it("enforces explicit read and purge scopes and rejects unknown scopes", async () => {
+    const env = createEnv();
+    const publisher = await bootstrapApp(env);
+    const tokens = "/api/admin/apps/inkpoint/tokens";
+    const releases = "/api/publish/inkpoint/releases";
+    const metadata = { version: "1.0.0", assets: [{ fileName: "shared.dmg" }] };
+    const readToken = await call(env, tokens, jsonRequest({ scopes: "read" }, ADMIN_TOKEN));
+    const purgeToken = await call(env, tokens, jsonRequest({ scopes: "purge" }, ADMIN_TOKEN));
+    const unknown = await call(env, tokens, jsonRequest({ scopes: "all" }, ADMIN_TOKEN));
+    expect(unknown.status).toBe(400);
+    const read = ((await readToken.json()) as { token: string }).token;
+    const purge = ((await purgeToken.json()) as { token: string }).token;
+    const created = await call(env, releases, jsonRequest(metadata, publisher));
+    const { release } = (await created.json()) as { release: { id: string } };
+    expect((await call(env, releases, jsonRequest(metadata, read))).status).toBe(403);
+    expect(
+      (
+        await call(env, releases + "/" + release.id, {
+          headers: { Authorization: `Bearer ${read}` },
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await call(env, releases + "/" + release.id, {
+          headers: { Authorization: `Bearer ${purge}` },
+        })
+      ).status,
+    ).toBe(403);
+    expect((await call(env, "/api/publish/inkpoint/purge", jsonRequest({}, read))).status).toBe(
+      403,
+    );
+    expect((await call(env, "/api/publish/inkpoint/purge", jsonRequest({}, purge))).status).toBe(
+      200,
+    );
+  });
+
+  it("rejects malformed digests before registering a draft", async () => {
+    const env = createEnv();
+    const token = await bootstrapApp(env);
+    const response = await call(
+      env,
+      "/api/publish/inkpoint/releases",
+      jsonRequest(
+        {
+          version: "1.0.0",
+          assets: [{ fileName: "shared.dmg", sha256: "not-a-sha-256" }],
+        },
+        token,
+      ),
+    );
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: "invalid_request" });
+  });
+
   it("is not swallowed by the /api/:app read routes", async () => {
     const env = createEnv();
     // 无令牌时必须是 401（说明打到了发布路由），而不是被当成 app="publish" 的读请求。
@@ -131,7 +186,9 @@ describe("publish API", () => {
     expect(body.release.status).toBe("draft");
     // 平台与架构由文件名在服务端推断，客户端不必重复声明。
     expect(body.release.assets[0]).toMatchObject({ platform: "macos-arm64", arch: "arm64" });
-    expect(body.uploads[0].objectKey).toBe("inkpoint/desktop/0.21.2/Inkpoint_0.21.2_aarch64.dmg");
+    expect(body.uploads[0].objectKey).toMatch(
+      /^release-staging\/inkpoint\/desktop\/stable\/0\.21\.2\/.+\/Inkpoint_0\.21\.2_aarch64\.dmg$/,
+    );
     expect(body.uploads[0].url).toContain("acc123.r2.cloudflarestorage.com");
     expect(body.uploads[0].url).toContain("X-Amz-Signature=");
     expect(body.uploads[0].expiresInSeconds).toBeGreaterThan(0);
@@ -158,7 +215,9 @@ describe("publish API", () => {
       "/api/publish/inkpoint/releases",
       jsonRequest({ version: "0.21.2", assets: [{ fileName: "Inkpoint.dmg" }] }, token),
     );
-    const { release } = (await created.json()) as { release: { id: string } };
+    const { release } = (await created.json()) as {
+      release: { id: string; assets: Array<{ objectKey: string }> };
+    };
 
     const completed = await call(env, `/api/publish/inkpoint/releases/${release.id}/complete`, {
       method: "POST",
@@ -178,9 +237,11 @@ describe("publish API", () => {
       "/api/publish/inkpoint/releases",
       jsonRequest({ version: "0.21.2", assets: [{ fileName: "Inkpoint.dmg" }] }, token),
     );
-    const { release } = (await created.json()) as { release: { id: string } };
+    const { release } = (await created.json()) as {
+      release: { id: string; assets: Array<{ objectKey: string }> };
+    };
 
-    await env.RELEASE_BUCKET!.put("inkpoint/desktop/0.21.2/Inkpoint.dmg", "binary");
+    await env.RELEASE_BUCKET!.put(release.assets[0].objectKey, "binary");
 
     const completed = await call(env, `/api/publish/inkpoint/releases/${release.id}/complete`, {
       method: "POST",
@@ -209,9 +270,11 @@ describe("latest route", () => {
       "/api/publish/inkpoint/releases",
       jsonRequest({ version: "0.21.2", assets: [{ fileName: "Inkpoint_aarch64.dmg" }] }, token),
     );
-    const { release } = (await created.json()) as { release: { id: string } };
+    const { release } = (await created.json()) as {
+      release: { id: string; assets: Array<{ objectKey: string }> };
+    };
 
-    await env.RELEASE_BUCKET!.put("inkpoint/desktop/0.21.2/Inkpoint_aarch64.dmg", "binary");
+    await env.RELEASE_BUCKET!.put(release.assets[0].objectKey, "binary");
     await call(env, `/api/publish/inkpoint/releases/${release.id}/complete`, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}` },
@@ -233,9 +296,11 @@ describe("latest cache headers", () => {
       "/api/publish/inkpoint/releases",
       jsonRequest({ version: "0.21.2", assets: [{ fileName: "Inkpoint_aarch64.dmg" }] }, token),
     );
-    const { release } = (await created.json()) as { release: { id: string } };
+    const { release } = (await created.json()) as {
+      release: { id: string; assets: Array<{ objectKey: string }> };
+    };
 
-    await env.RELEASE_BUCKET!.put("inkpoint/desktop/0.21.2/Inkpoint_aarch64.dmg", "binary");
+    await env.RELEASE_BUCKET!.put(release.assets[0].objectKey, "binary");
     await call(env, `/api/publish/inkpoint/releases/${release.id}/complete`, {
       method: "POST",
       headers: { Authorization: `Bearer ${token}` },

@@ -1,6 +1,6 @@
 /**
  * @file router.ts
- * @description 分发 Worker 的请求入口：建立上下文 → 边缘缓存命中 → 按既有顺序分发路由族 → 404。
+ * @description 分发 Worker 的请求入口：建立上下文 → 按既有顺序分发路由族 → 404。
  *
  * 路由族按职责拆在 `router/routes/` 与 `distribution/`、`releases/` 下（见各自文件头）。
  * **顺序本身有行为语义**：purge/首页 → 版本 API/镜像/updater → 各端 latest/安装脚本 →
@@ -12,6 +12,7 @@ import type { Env } from "./types.ts";
 import { createRouterContext } from "./router/context.ts";
 import { handleCatalogRoutes } from "./router/routes/catalog.ts";
 import { handleLatestArtifactsRoutes } from "./router/routes/latest-artifacts.ts";
+import { handleLocalAiRuntimeRoutes } from "./router/routes/local-ai-runtime.ts";
 import { handleManifestApiRoutes } from "./router/routes/manifest-api.ts";
 import { handlePublishRoutes } from "./router/routes/publish.ts";
 import { handleSystemRoutes } from "./router/routes/system.ts";
@@ -27,10 +28,11 @@ export async function handleRequest(
   const pluginResponse = await handlePluginGitHub(request, env);
   if (pluginResponse) return pluginResponse;
 
-  const { context, cachedResponse } = await createRouterContext(request, env, ctx);
-  if (cachedResponse) {
-    return cachedResponse;
-  }
+  // 运行时先于通用缓存和目录路由，避免命中常规下载缓存或回源规则。
+  const localAiRuntimeResponse = await handleLocalAiRuntimeRoutes(request, env, ctx);
+  if (localAiRuntimeResponse) return localAiRuntimeResponse;
+
+  const context = createRouterContext(request, env, ctx);
 
   // 发布/管理端点必须排在其它族之前：`/api/publish/...` 里的 `publish` 会被
   // `/api/:app/...` 当成应用名匹配掉。

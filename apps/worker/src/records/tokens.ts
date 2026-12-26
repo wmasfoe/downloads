@@ -11,7 +11,19 @@
 import { TOKEN_PREFIX } from "@inkpoint/downloads-contract";
 import type { Env } from "../types.ts";
 import type { TokenRow } from "./db.ts";
-import { newId } from "./db.ts";
+import { newId, RecordError } from "./db.ts";
+
+type Scope = "publish" | "read" | "purge";
+const VALID_SCOPES = new Set<string>(["publish", "read", "purge"]);
+
+function parseScopes(scopes: string): Set<string> {
+  return new Set(
+    scopes
+      .trim()
+      .split(/[\s,]+/)
+      .filter(Boolean),
+  );
+}
 
 export interface TokenRecord {
   id: string;
@@ -53,12 +65,24 @@ export async function mintToken(
   appId: string,
   options: { name?: string; scopes?: string } = {},
 ): Promise<MintedToken> {
+  const scopes =
+    typeof options.scopes === "string" ? parseScopes(options.scopes) : new Set(["publish"]);
+  if (
+    (options.scopes !== undefined && typeof options.scopes !== "string") ||
+    scopes.size === 0 ||
+    [...scopes].some((scope) => !VALID_SCOPES.has(scope))
+  ) {
+    throw new RecordError("scopes must contain publish, read, or purge", {
+      status: 400,
+      code: "invalid_request",
+    });
+  }
   const token = randomToken();
   const record: TokenRecord = {
     id: newId("tok"),
     appId,
     name: options.name,
-    scopes: options.scopes ?? "publish",
+    scopes: [...scopes].join(","),
     createdAt: new Date().toISOString(),
   };
 
@@ -129,6 +153,7 @@ export async function authenticatePublish(
   db: D1Database,
   request: Request,
   appId: string,
+  scope: Scope,
   ctx?: ExecutionContext,
 ): Promise<AuthResult> {
   const token = bearerToken(request);
@@ -157,6 +182,12 @@ export async function authenticatePublish(
       code: "forbidden",
       message: `token belongs to app "${row.app_id}", not "${appId}"`,
     };
+  }
+
+  const scopes = parseScopes(row.scopes);
+  // The original publish token grants all v1 app operations, including inspect and purge.
+  if (!scopes.has("publish") && !scopes.has(scope)) {
+    return { ok: false, status: 403, code: "forbidden", message: `token requires ${scope} scope` };
   }
 
   // 记录使用时间是审计信息，不能阻塞发布请求。
