@@ -2,7 +2,7 @@
   "name": "@inkpoint/downloads-client",
   "version": "0.1.0",
   "license": "GPL-3.0-or-later",
-  "description": "Publish releases to the Inkpoint download center from Node or a GitHub Action.",
+  "description": "Read download center manifests and publish releases from Node or CI.",
   "type": "module",
   "sideEffects": false,
   "files": [
@@ -17,6 +17,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./read": {
+      "types": "./dist/read.d.ts",
+      "import": "./dist/read.js"
     }
   },
   "scripts": {

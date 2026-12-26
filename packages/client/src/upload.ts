@@ -44,39 +44,38 @@ export interface UploadOptions {
   retryDelayMs: (attempt: number) => number;
 }
 
-/**
- * 用预签名 URL PUT 一个文件。
- *
- * 预签名 URL 会过期，CI 在超大文件上重试时可能拿到 403 `Request has expired`；
- * 因此这里把 403 也视为可重试（由调用方重新登记发布换取新签名），但只在调用方
- * 明确提供 `refreshUrl` 时才重取——否则 403 就是真的凭证问题，重试只会浪费时间。
- */
+/** 用预签名 URL PUT 一个文件；签名过期后由调用方重新登记草稿。 */
 export async function uploadFile(options: UploadOptions): Promise<void> {
   const { filePath, url, headers, retries, fetchImpl, retryDelayMs } = options;
+  const { size } = await stat(filePath);
 
   for (let attempt = 0; ; attempt++) {
+    const stream = createReadStream(filePath);
+    let error: DownloadCenterError;
     try {
-      const { size } = await stat(filePath);
       // Node 的 fetch（undici）要求流式请求体显式声明 duplex。
       const init = {
         method: "PUT",
         headers: { ...headers, "Content-Length": String(size) },
-        body: createReadStream(filePath) as unknown as BodyInit,
+        body: stream as unknown as BodyInit,
         duplex: "half",
+        redirect: "manual",
       } as RequestInit;
 
       const response = await fetchImpl(url, init);
+      await response.body?.cancel().catch(() => {});
       if (response.ok) return;
 
-      const body = await response.text().catch(() => "");
-      throw new DownloadCenterError(`Upload failed with ${response.status} ${body}`.trim(), {
+      // S3 错误正文可能包含预签名请求中的凭据。
+      error = new DownloadCenterError(`Upload failed with ${response.status}`, {
         status: response.status,
-        body,
       });
-    } catch (error) {
-      const retryable = error instanceof DownloadCenterError ? error.retryable : true;
-      if (!retryable || attempt >= retries) throw error;
-      await delay(retryDelayMs(attempt));
+    } catch {
+      error = new DownloadCenterError("Upload request failed");
+    } finally {
+      stream.destroy();
     }
+    if (!error.retryable || attempt >= retries) throw error;
+    await delay(retryDelayMs(attempt));
   }
 }

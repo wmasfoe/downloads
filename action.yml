@@ -27,7 +27,7 @@ inputs:
     required: false
     default: https://download.jiaqi.im
   category:
-    description: Force a category (desktop, android, ios). Omit to infer per file.
+    description: One category per release (desktop, android, ios). Omit to infer from the batch.
     required: false
     default: ""
   channel:
@@ -83,6 +83,9 @@ runs:
         INPUT_CONCURRENCY: ${{ inputs.concurrency }}
       run: |
         set -euo pipefail
+        # Expand patterns without word splitting, including patterns with spaces.
+        IFS=
+        shopt -s nullglob
 
         args=(--app "$INPUT_APP" --version "$INPUT_VERSION" --concurrency "$INPUT_CONCURRENCY")
         file_count=0
@@ -98,10 +101,8 @@ runs:
             continue
           fi
           matches=()
-          shopt -s nullglob
           # shellcheck disable=SC2206 # 这里就是要 glob 展开
           matches=( $line )
-          shopt -u nullglob
           if [ ${#matches[@]} -eq 0 ]; then
             echo "::error::no files matched '$line'"
             exit 1
@@ -125,4 +126,4 @@ runs:
         if [ -n "$INPUT_RELEASE_NOTES_URL" ]; then args+=(--release-notes-url "$INPUT_RELEASE_NOTES_URL"); fi
         if [ -n "$INPUT_TAG" ]; then args+=(--tag "$INPUT_TAG"); fi
 
-        node "${{ github.action_path }}/action/publish.mjs" "${args[@]}"
+        node "$GITHUB_ACTION_PATH/action/publish.mjs" "${args[@]}"

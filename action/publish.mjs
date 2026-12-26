@@ -1,8 +1,8 @@
+#!/usr/bin/env node
 // 由 scripts/build-action.mjs 生成，请勿手改。改动后请运行 pnpm build:action。
 
 // packages/client/src/cli.ts
 import { appendFile } from "node:fs/promises";
-import { basename as basename2 } from "node:path";
 
 // packages/contract/src/platform.ts
 function isArm64AssetName(name) {
@@ -119,9 +119,6 @@ var routes = {
   adminToken: (app, tokenId) => `/api/admin/apps/${enc(app)}/tokens/${enc(tokenId)}`
 };
 
-// packages/client/src/index.ts
-import { basename } from "node:path";
-
 // packages/client/src/http.ts
 var DownloadCenterError = class extends Error {
   status;
@@ -146,14 +143,16 @@ function joinUrl(baseUrl, path) {
   return `${baseUrl.replace(/\/+$/, "")}${path}`;
 }
 async function requestJson(options) {
-  const { baseUrl, path, method, token, body, retries, fetchImpl, retryDelayMs } = options;
+  const { baseUrl, path, method, init, body, retries, fetchImpl, retryDelayMs } = options;
   const url = joinUrl(baseUrl, path);
+  const headers = new Headers(init?.headers);
+  headers.set("Accept", "application/json");
+  if (body !== void 0) headers.set("Content-Type", "application/json");
   for (let attempt = 0; ; attempt++) {
     try {
-      const headers = { Accept: "application/json" };
-      if (body !== void 0) headers["Content-Type"] = "application/json";
-      if (token) headers.Authorization = `Bearer ${token}`;
       const response = await fetchImpl(url, {
+        ...init,
+        credentials: "omit",
         method,
         headers,
         body: body === void 0 ? void 0 : JSON.stringify(body)
@@ -183,10 +182,106 @@ function safeJsonParse(text) {
   }
 }
 
+// packages/client/src/plan.ts
+import { stat } from "node:fs/promises";
+import { basename } from "node:path";
+function invalidRequest(message) {
+  throw new DownloadCenterError(message, { code: "invalid_request" });
+}
+function platformCategory(platform) {
+  if (platform === "other" || platform === "updater") return void 0;
+  return platform === "android" || platform === "ios" ? platform : "desktop";
+}
+function fileCategory(fileName, platform) {
+  const lower = fileName.toLowerCase();
+  const base = lower.replace(/\.(?:sig|zsync)$/, "");
+  if (["updater.json", "install.sh", "install.ps1"].includes(base) || /(?:\.app\.tar\.gz|\.(?:nsis|msi)\.zip)$/.test(base)) {
+    return "desktop";
+  }
+  return platformCategory(base === lower ? platform : classifyAssetFile(base).platform);
+}
+async function planPublish({
+  files,
+  category,
+  channel,
+  concurrency
+}) {
+  if (!files.length) invalidRequest("publish requires at least one file");
+  if (category !== void 0 && !["desktop", "android", "ios"].includes(category)) {
+    invalidRequest("category must be one of desktop, android, ios");
+  }
+  if (channel !== void 0 && !["stable", "beta"].includes(channel)) {
+    invalidRequest("channel must be one of stable, beta");
+  }
+  if (concurrency !== void 0 && (!Number.isInteger(concurrency) || concurrency < 1)) {
+    invalidRequest("concurrency must be a positive integer");
+  }
+  const seen = /* @__PURE__ */ new Set();
+  const categories = /* @__PURE__ */ new Set();
+  const plannedFiles = files.map((file) => {
+    const fileName = file.fileName ?? basename(file.path);
+    if (seen.has(fileName)) invalidRequest(`duplicate file name in publish request: ${fileName}`);
+    seen.add(fileName);
+    const inferred = classifyAssetFile(fileName);
+    const namedCategory = fileCategory(fileName, inferred.platform);
+    const declaredCategory = file.platform && platformCategory(file.platform);
+    if (namedCategory && declaredCategory && namedCategory !== declaredCategory) {
+      invalidRequest(
+        `${fileName} indicates ${namedCategory}, but platform ${file.platform} indicates ${declaredCategory}`
+      );
+    }
+    const detectedCategory2 = namedCategory ?? declaredCategory;
+    if (detectedCategory2) categories.add(detectedCategory2);
+    const platform = file.platform ?? inferred.platform;
+    const arch = file.arch ?? inferred.arch;
+    const asset = {
+      fileName,
+      platform,
+      arch,
+      contentType: file.contentType ?? getMimeType(fileName),
+      sha256: file.sha256
+    };
+    return {
+      path: file.path,
+      asset,
+      label: file.platform || file.arch ? platformLabel(platform, arch) : inferred.platformLabel
+    };
+  });
+  if (categories.size > 1) {
+    invalidRequest(
+      `mixed release categories (${[...categories].join(", ")}); publish each category separately`
+    );
+  }
+  const [detectedCategory] = categories;
+  if (category && detectedCategory && category !== detectedCategory) {
+    invalidRequest(`category ${category} conflicts with ${detectedCategory} artifacts`);
+  }
+  for (const { path } of plannedFiles) {
+    if (!(await stat(path)).isFile()) invalidRequest(`not a regular file: ${path}`);
+  }
+  return { category: category ?? detectedCategory ?? "desktop", files: plannedFiles };
+}
+
+// packages/client/src/read.ts
+function createDownloadCenterReader(options) {
+  const get = (path) => requestJson({
+    baseUrl: options.baseUrl,
+    path,
+    method: "GET",
+    retries: options.retries ?? 3,
+    fetchImpl: options.fetch ?? globalThis.fetch,
+    retryDelayMs: options.retryDelayMs ?? defaultRetryDelay
+  });
+  return {
+    listReleases: (app) => get(routes.releases(app)),
+    getVersionManifest: (app) => get(routes.versionJson(app))
+  };
+}
+
 // packages/client/src/upload.ts
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
+import { stat as stat2 } from "node:fs/promises";
 async function sha256File(filePath) {
   const hash = createHash("sha256");
   let sizeBytes = 0;
@@ -204,86 +299,77 @@ async function sha256File(filePath) {
 }
 async function uploadFile(options) {
   const { filePath, url, headers, retries, fetchImpl, retryDelayMs } = options;
+  const { size } = await stat2(filePath);
   for (let attempt = 0; ; attempt++) {
+    const stream = createReadStream(filePath);
+    let error;
     try {
-      const { size } = await stat(filePath);
       const init = {
         method: "PUT",
         headers: { ...headers, "Content-Length": String(size) },
-        body: createReadStream(filePath),
-        duplex: "half"
+        body: stream,
+        duplex: "half",
+        redirect: "manual"
       };
       const response = await fetchImpl(url, init);
-      if (response.ok) return;
-      const body = await response.text().catch(() => "");
-      throw new DownloadCenterError(`Upload failed with ${response.status} ${body}`.trim(), {
-        status: response.status,
-        body
+      await response.body?.cancel().catch(() => {
       });
-    } catch (error) {
-      const retryable = error instanceof DownloadCenterError ? error.retryable : true;
-      if (!retryable || attempt >= retries) throw error;
-      await delay(retryDelayMs(attempt));
+      if (response.ok) return;
+      error = new DownloadCenterError(`Upload failed with ${response.status}`, {
+        status: response.status
+      });
+    } catch {
+      error = new DownloadCenterError("Upload request failed");
+    } finally {
+      stream.destroy();
     }
+    if (!error.retryable || attempt >= retries) throw error;
+    await delay(retryDelayMs(attempt));
   }
 }
 
 // packages/client/src/index.ts
 function createDownloadCenter(options) {
-  const baseUrl = options.baseUrl.replace(/\/+$/, "");
+  const { baseUrl } = options;
   const fetchImpl = options.fetch ?? globalThis.fetch;
   const retries = options.retries ?? 3;
   const retryDelayMs = options.retryDelayMs ?? defaultRetryDelay;
-  const call = (path, method, body, auth = true) => requestJson({
-    baseUrl,
-    path,
-    method,
-    body,
-    retries,
-    fetchImpl,
-    retryDelayMs,
-    token: auth ? requireToken(options.token) : void 0
-  });
+  const call = (path, method, body) => {
+    const token = requireToken(options.token);
+    return requestJson({
+      baseUrl,
+      path,
+      method,
+      body,
+      retries,
+      fetchImpl,
+      retryDelayMs,
+      init: { headers: { Authorization: `Bearer ${token}` }, redirect: "manual" }
+    }).catch((error) => {
+      throw redactPublishError(error, token, method, path);
+    });
+  };
   const center = {
-    listReleases: (app) => call(routes.releases(app), "GET", void 0, false),
-    getVersionManifest: (app) => call(routes.versionJson(app), "GET", void 0, false),
+    ...createDownloadCenterReader({ baseUrl, fetch: fetchImpl, retries, retryDelayMs }),
     createRelease: (app, request) => call(routes.publishReleases(app), "POST", request),
     completeRelease: (app, releaseId) => call(routes.completeRelease(app, releaseId), "POST"),
     yankRelease: (app, releaseId) => call(routes.yankRelease(app, releaseId), "DELETE"),
     purge: (app) => call(routes.publishPurge(app), "POST"),
     async publish(publishOptions) {
-      const { app, version, files, onProgress } = publishOptions;
-      if (files.length === 0) {
-        throw new DownloadCenterError("publish requires at least one file", {
-          code: "invalid_request"
-        });
-      }
-      const seen = /* @__PURE__ */ new Set();
+      const { app, version, onProgress } = publishOptions;
+      const { category, files } = await planPublish(publishOptions);
+      requireToken(options.token);
+      const total = files.length;
       const assets = [];
-      const digests = /* @__PURE__ */ new Map();
-      for (const [index, file] of files.entries()) {
-        const fileName = file.fileName ?? basename(file.path);
-        if (seen.has(fileName)) {
-          throw new DownloadCenterError(`duplicate file name in publish request: ${fileName}`, {
-            code: "invalid_request"
-          });
-        }
-        seen.add(fileName);
+      for (const [index, { path, asset }] of files.entries()) {
+        const { fileName } = asset;
         onProgress?.({ stage: "hash", fileName, index, total: files.length });
-        const digest = file.sha256 !== void 0 ? { sha256: file.sha256, sizeBytes: (await sha256File(file.path)).sizeBytes } : await sha256File(file.path);
-        digests.set(fileName, digest);
-        const classification = classifyAssetFile(fileName);
-        assets.push({
-          fileName,
-          platform: file.platform ?? classification.platform,
-          arch: file.arch ?? classification.arch,
-          contentType: file.contentType ?? getMimeType(fileName),
-          sha256: digest.sha256
-        });
+        const sha256 = asset.sha256 ?? (await sha256File(path)).sha256;
+        assets.push({ ...asset, sha256 });
       }
       const created = await center.createRelease(app, {
         version,
-        category: publishOptions.category,
+        category,
         channel: publishOptions.channel,
         notes: publishOptions.notes,
         releaseNotesUrl: publishOptions.releaseNotesUrl,
@@ -291,38 +377,65 @@ function createDownloadCenter(options) {
         assets
       });
       const uploadsByFile = new Map(created.uploads.map((upload) => [upload.fileName, upload]));
-      const queue = files.map((file, index) => ({ file, index }));
-      let cursor = 0;
-      const total = files.length;
-      const worker = async () => {
-        while (cursor < queue.length) {
-          const { file, index } = queue[cursor++];
-          const fileName = file.fileName ?? basename(file.path);
-          const upload = uploadsByFile.get(fileName);
-          if (!upload) {
-            throw new DownloadCenterError(`server did not return an upload URL for ${fileName}`, {
-              code: "invalid_request"
-            });
-          }
-          onProgress?.({ stage: "upload", fileName, index, total });
-          await uploadFile({
-            filePath: file.path,
-            url: upload.url,
-            headers: upload.headers,
-            retries,
-            fetchImpl,
-            retryDelayMs
+      const queue = files.map(({ path, asset }, index) => {
+        const { fileName } = asset;
+        const upload = uploadsByFile.get(fileName);
+        if (!upload) {
+          throw new DownloadCenterError(`server did not return an upload URL for ${fileName}`, {
+            code: "invalid_request"
           });
-          onProgress?.({ stage: "uploaded", fileName, index, total });
+        }
+        return { path, fileName, index, upload };
+      });
+      let cursor = 0;
+      let uploadFailed = false;
+      const worker = async () => {
+        try {
+          while (cursor < queue.length) {
+            if (uploadFailed) return;
+            const { path, fileName, index, upload } = queue[cursor++];
+            onProgress?.({ stage: "upload", fileName, index, total });
+            await uploadFile({
+              filePath: path,
+              url: upload.url,
+              headers: upload.headers,
+              retries,
+              fetchImpl,
+              retryDelayMs
+            });
+            onProgress?.({ stage: "uploaded", fileName, index, total });
+          }
+        } catch (error) {
+          uploadFailed = true;
+          throw error;
         }
       };
-      const concurrency = Math.max(1, Math.min(publishOptions.concurrency ?? 3, total));
-      await Promise.all(Array.from({ length: concurrency }, worker));
+      const concurrency = Math.min(publishOptions.concurrency ?? 3, total);
+      const results = await Promise.allSettled(Array.from({ length: concurrency }, worker));
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure) throw failure.reason;
       onProgress?.({ stage: "complete", releaseId: created.release.id });
       return center.completeRelease(app, created.release.id);
     }
   };
   return center;
+}
+function redactPublishError(error, token, method, path) {
+  if (!(error instanceof DownloadCenterError)) {
+    return new DownloadCenterError(`${method} ${path} request failed`);
+  }
+  const redact = (value) => value.replaceAll(token, "[redacted]").replace(/(X-Amz-(?:Credential|Security-Token|Signature)=)[^&\s"'<>]+/gi, "$1[redacted]");
+  const body = error.body === void 0 ? void 0 : JSON.parse(
+    JSON.stringify(
+      error.body,
+      (_key, value) => typeof value === "string" ? redact(value) : value
+    )
+  );
+  return new DownloadCenterError(redact(error.message), {
+    status: error.status,
+    code: error.code,
+    body
+  });
 }
 function requireToken(token) {
   if (!token) {
@@ -337,18 +450,18 @@ function requireToken(token) {
 var USAGE = `downloads-publish \u2014 publish a release to the download center
 
 Usage:
-  downloads-publish --app <app> --version <version> --file <path> [--file <path>...] [options]
+  downloads-publish --app <app> --version <version> --file <path>... [options]
 
 Required:
   --app <name>              Application id, e.g. inkpoint
   --version <semver>        Version being published, e.g. 0.21.2
-  --file <path>             File to publish (repeatable; shell globs are fine)
+  --file <path>...          Files to publish (repeatable; accepts shell-expanded globs)
 
 Options:
   --file-path <path>        Alias of --file (matches the action input name)
   --url <baseUrl>           Download center base URL (env DOWNLOAD_CENTER_URL)
   --token <token>           Publish token (env DOWNLOAD_CENTER_TOKEN)
-  --category <name>         desktop | android | ios (default: inferred per file)
+  --category <name>         desktop | android | ios (inferred for the batch; default desktop)
   --channel <name>          stable | beta (default: stable)
   --notes <text>            Release notes (markdown)
   --notes-file <path>       Read release notes from a file
@@ -380,6 +493,9 @@ function parseArgs(argv) {
       case "--file":
       case "--file-path":
         args.files.push(next());
+        while (argv[i + 1] !== void 0 && !argv[i + 1].startsWith("-")) {
+          args.files.push(next());
+        }
         break;
       case "--url":
         args.url = next();
@@ -407,7 +523,7 @@ function parseArgs(argv) {
         break;
       case "--concurrency": {
         const parsed = Number(next());
-        if (!Number.isFinite(parsed) || parsed < 1) {
+        if (!Number.isInteger(parsed) || parsed < 1) {
           throw new Error("--concurrency must be a positive integer");
         }
         args.concurrency = parsed;
@@ -470,31 +586,33 @@ async function main() {
   const token = args.token ?? process.env.DOWNLOAD_CENTER_TOKEN;
   const notes = await readNotes(args);
   const files = args.files.map((filePath) => ({ path: filePath }));
+  const selection = {
+    files,
+    category: args.category,
+    channel: args.channel,
+    concurrency: args.concurrency
+  };
   if (args.dryRun) {
+    const plan = await planPublish(selection);
     process.stdout.write(`dry run: ${app}@${version} \u2192 ${url}
 `);
-    for (const file of files) {
-      const fileName = basename2(file.path);
-      const classification = classifyAssetFile(fileName);
-      process.stdout.write(
-        `  ${fileName} \u2192 ${app}/${args.category ?? classification.category}/${version}/${fileName} (${classification.platformLabel})
-`
-      );
+    for (const { asset, label } of plan.files) {
+      const { fileName } = asset;
+      const path = routes.asset(app, plan.category, version, fileName);
+      process.stdout.write(`  ${fileName} \u2192 ${path} (${label})
+`);
     }
     return;
   }
   if (!token) fail("--token or DOWNLOAD_CENTER_TOKEN is required");
   const center = createDownloadCenter({ baseUrl: url, token });
   const result = await center.publish({
+    ...selection,
     app,
     version,
-    files,
-    category: args.category,
-    channel: args.channel,
     notes,
     releaseNotesUrl: args.releaseNotesUrl,
     tagName: args.tag,
-    concurrency: args.concurrency,
     onProgress: (event) => {
       const line = formatEvent(event);
       if (line) process.stdout.write(`${line}

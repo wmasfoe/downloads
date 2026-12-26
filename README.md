@@ -16,14 +16,14 @@ It exists to solve three problems that GitHub Releases cannot:
 
 ```
 apps/worker/            Cloudflare Worker: public read API + binaries + publish/admin API
-packages/contract/      Shared types, platform rules and route builders (published)
-packages/client/        Node SDK + CLI used by the action (published)
+packages/contract/      Shared types, platform rules and routes with no Node dependencies
+packages/client/        Node publisher, CLI, and browser-compatible read entry
 action/                 Committed single-file bundle executed by the composite action
 action.yml              The composite action itself
 ```
 
 `packages/contract` is the single source of truth for the HTTP contract. The Worker and the SDK both
-depend on it, so changing a field anywhere else is a compile error rather than a production drift.
+depend on it. Both packages live in this monorepo and are currently unpublished on npm.
 
 ## Publishing a release
 
@@ -32,12 +32,17 @@ The flow is **register → upload directly to R2 → complete**:
 1. `POST /api/publish/:app/releases` records the version and returns one presigned R2 URL per file.
 2. The client `PUT`s each file straight to R2. Bytes never pass through the Worker — its inbound
    request limit is 100 MB on Free/Pro zones, and the current AppImage is already 92 MB.
-3. `POST /api/publish/:app/releases/:id/complete` verifies every object exists in R2, records its
-   real size and checksum, marks the version as published and purges the edge cache.
+3. `POST /api/publish/:app/releases/:id/complete` verifies every object exists in R2, records its size
+   and available checksum, marks the version as published and purges the edge cache.
 
 Because the Worker only handles metadata, publishing cost is independent of artifact size.
 
 ### From GitHub Actions
+
+Use an explicit `url` when targeting the new domain and point it directly at the Worker serving the
+publish API. The Action default is still `https://download.jiaqi.im`. The sample uses `@v1` with
+explicit categories and literal paths. Pin a commit containing the updated Action to use the
+batch inference and glob handling described below.
 
 ```yaml
 - name: Publish to the download center
@@ -45,23 +50,63 @@ Because the Worker only handles metadata, publishing cost is independent of arti
   with:
     app: inkpoint
     version: ${{ steps.version.outputs.version }}
+    url: https://downloads.jiaqi.im
+    category: desktop
     files: |
-      release-artifacts/*.dmg
-      release-artifacts/*.AppImage
-      release-artifacts/*.deb
-      release-artifacts/*-setup.exe
-      dist-desktop/updater.json
-      homebrew-tap/install-md-editor.sh
+      release artifacts/Inkpoint_aarch64.dmg
+      release artifacts/Inkpoint_aarch64.app.tar.gz
+      release artifacts/Inkpoint_aarch64.app.tar.gz.sig
+      release artifacts/Inkpoint_x64-setup.exe
+      release artifacts/Inkpoint_x64-setup.exe.sig
+      release artifacts/Inkpoint_amd64.AppImage
+      release artifacts/Inkpoint_amd64.AppImage.sig
+      release artifacts/Inkpoint_amd64.AppImage.zsync
+      release artifacts/Inkpoint_amd64.deb
+      release artifacts/Inkpoint_amd64.deb.sig
+      release artifacts/updater.json
+      release artifacts/install.sh
+      release artifacts/install.ps1
     token: ${{ secrets.DOWNLOAD_CENTER_TOKEN }}
     release-notes-url: https://github.com/owner/repo/releases/tag/${{ github.ref_name }}
     tag: ${{ github.ref_name }}
 ```
 
-`files` takes one entry per line; each entry is either a literal path or a shell glob. Platform and
-architecture are inferred from the file name by the rules in `packages/contract/src/platform.ts`
-(`aarch64` counts as ARM64, an unmarked `.dmg` is Apple Silicon, and so on).
+`files` takes one literal path or Bash glob per line. Leave out shell quotes in the input. For
+example, `release artifacts/*.apk` matches APKs in the directory named `release artifacts`. Each
+pattern must match at least one file. Platform and architecture are inferred from the final file
+name by the contract rules, including `aarch64` as ARM64.
 
-The release notes are optional; pass `notes` or `notes-file`.
+An invocation publishes exactly one category. Unambiguous installers and updater assets determine
+the shared category when omitted, and generic files can accompany that batch. With only generic
+files, the default is `desktop`; use `category` to choose another. Mixed categories and a category
+that conflicts with a recognized artifact are rejected before registration. Call the Action
+separately for desktop, Android and iOS. The channel defaults to `stable`; set `channel: beta`
+explicitly for a prerelease.
+
+Stage and sign the files in your own build workflow. The example covers a Tauri release for macOS
+ARM64, Windows x64 and Linux x64 (AppImage and deb). In `updater.json`, set the release version and
+give each supported Tauri platform entry a versioned URL and the complete contents of its paired
+`.sig` file. For the four targets above, pair these exact payload filenames with their adjacent
+signatures. Use the platform keys configured in your updater.
+
+| Target           | Payload                       | Signature                         |
+| :--------------- | :---------------------------- | :-------------------------------- |
+| macOS ARM64      | `Inkpoint_aarch64.app.tar.gz` | `Inkpoint_aarch64.app.tar.gz.sig` |
+| Windows x64 NSIS | `Inkpoint_x64-setup.exe`      | `Inkpoint_x64-setup.exe.sig`      |
+| Linux x64        | `Inkpoint_amd64.AppImage`     | `Inkpoint_amd64.AppImage.sig`     |
+| Linux x64 deb    | `Inkpoint_amd64.deb`          | `Inkpoint_amd64.deb.sig`          |
+
+For example, the macOS entry for `0.31.0` uses
+`https://downloads.jiaqi.im/inkpoint/desktop/0.31.0/Inkpoint_aarch64.app.tar.gz`. Upload the same
+bytes that were signed. Add payload and signature pairs for every additional supported target.
+Stage copies of the install scripts with the exact names `install.sh` and `install.ps1`. Release
+notes can be passed with `notes` or `notes-file`.
+
+Keep Inkpoint's legacy updater address
+`https://download.jiaqi.im/inkpoint/desktop/updater.json` and its independent fallback
+`https://raw.githubusercontent.com/wmasfoe/homebrew-tap/main/md-editor-latest.json`. Maintain the
+GitHub fallback manifest and the corresponding signed GitHub assets in their own release
+workflow. Keep the existing GitHub Release assets used by AppImage zsync.
 
 ### From Node
 
@@ -69,7 +114,7 @@ The release notes are optional; pass `notes` or `notes-file`.
 import { createDownloadCenter } from "@inkpoint/downloads-client";
 
 const center = createDownloadCenter({
-  baseUrl: "https://download.jiaqi.im",
+  baseUrl: "https://downloads.jiaqi.im",
   token: process.env.DOWNLOAD_CENTER_TOKEN,
 });
 
@@ -81,9 +126,48 @@ await center.publish({
 });
 ```
 
-`publish()` hashes each file, registers the release, uploads with bounded concurrency, retries
-network failures with backoff, and completes the release. `createDownloadCenter()` also exposes the
-lower-level calls (`createRelease`, `completeRelease`, `yankRelease`, `purge`, `listReleases`).
+`publish()` hashes files, registers the release, uploads with bounded concurrency and completes the
+release. It retries network errors, HTTP 429 and 5xx responses with backoff. A rejected or expired
+upload signature requires a new registration of the draft. Use `createRelease`, `completeRelease`,
+`yankRelease` and `purge` for direct v1 API calls. The Node entry also exposes `listReleases` and
+`getVersionManifest`.
+
+Keep the publish token in a CI secret or the environment of a trusted Node process. Browser and
+desktop/mobile application bundles should use public reads and signed downloads.
+
+### From the installed CLI
+
+```bash
+./node_modules/.bin/downloads-publish \
+  --url https://downloads.jiaqi.im --app inkpoint --version 0.31.0 \
+  --category android --file "release artifacts"/*.apk --dry-run
+```
+
+The shell expands the glob. The CLI also accepts repeated `--file` and its alias `--file-path` for
+individual paths. The preview validates the same local files and category used for publication.
+Remove `--dry-run` to publish with the `DOWNLOAD_CENTER_TOKEN` environment variable.
+
+### From a website
+
+`@inkpoint/downloads-client/read` exposes the public version and history endpoints through Fetch.
+It has no Node runtime dependency and sends no credentials. The [read example](packages/client/examples/read-releases.mjs)
+loads both manifests using the same code as the Node client.
+
+```js
+import { createDownloadCenterReader } from "@inkpoint/downloads-client/read";
+
+const reader = createDownloadCenterReader({ baseUrl: "https://downloads.jiaqi.im" });
+const [version, releases] = await Promise.all([
+  reader.getVersionManifest("inkpoint"),
+  reader.listReleases("inkpoint"),
+]);
+
+console.log(version.desktop?.version, releases.releases);
+```
+
+Use the manifests for version displays, release lists and download links. The existing HTTP routes
+below provide latest binaries and Tauri manifests. Your app's release build and native updater
+remain responsible for signing, verification, installation and update-source fallback.
 
 ## Onboarding a new app
 
@@ -105,7 +189,7 @@ curl -fsS -X POST "$CENTER/api/admin/apps/otherapp/tokens" \
   -d '{"name":"release-workflow"}'
 ```
 
-Then add the action step to that repository's release workflow. Nothing else is needed: the app
+Then add the Action step to that repository's release workflow and verify the app's release
 appears at `/<app>/`, `/<app>/desktop/`, `/api/<app>/releases` and `/api/<app>/version.json`.
 
 ## Public routes
@@ -211,8 +295,9 @@ credentials before it can sign uploads.
 5. **Store the token as `DOWNLOAD_CENTER_TOKEN`** in the app repository's Actions secrets.
 6. **Publish one small release** and confirm it appears at `/api/<app>/releases`. This is the only
    step that exercises a real presigned `PUT` against R2; the test suite stops at the signature.
-7. Existing versions keep working through the legacy chain, so there is no data migration step —
-   the record store simply starts filling from the first publish.
+7. Before the first record-backed release for an existing app, verify that the version catalog,
+   mobile manifests, package URLs and fixed updater and installer addresses retain their legacy
+   contents. Plan the historical data migration and rollback with the Worker rollout.
 
 ## Releasing the action
 
@@ -229,18 +314,21 @@ git push origin v1 --force
 Breaking changes to the action inputs get a new major (`v2`); keep `v1` available so existing
 workflows keep working.
 
-## Publishing the npm packages
+## Installing local npm tarballs
 
-The action path does not need npm: it runs the committed bundle. To publish the packages for
-programmatic use:
+The Action executes the committed bundle directly. To try the unpublished SDK in another
+project, build and pack both packages from this checkout. `pnpm pack` resolves the client's
+workspace dependency to the contract package version for npm consumers.
 
 ```bash
-pnpm build
-pnpm --filter @inkpoint/downloads-contract publish --access public
-pnpm --filter @inkpoint/downloads-client publish --access public
-```
+pnpm build:packages
+PACK_DIR="$(mktemp -d)"
+pnpm --filter @inkpoint/downloads-contract pack --out "$PACK_DIR/downloads-contract.tgz"
+pnpm --filter @inkpoint/downloads-client pack --out "$PACK_DIR/downloads-client.tgz"
 
-The npm scope (`@inkpoint`) must exist on npmjs.com before the first publish.
+# Run in the consumer project, in the same shell.
+npm install "$PACK_DIR/downloads-contract.tgz" "$PACK_DIR/downloads-client.tgz"
+```
 
 ## License
 
