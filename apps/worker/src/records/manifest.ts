@@ -5,7 +5,6 @@
  */
 
 import {
-  desktopLatestSlug,
   platformLabel,
   type AppVersionManifest,
   type PlatformAssetInfo,
@@ -18,7 +17,7 @@ import {
   type ReleasesManifest,
 } from "@inkpoint/downloads-contract";
 import { formatBytes } from "../shared/format-bytes.ts";
-import { compareSemver } from "../releases/semver.ts";
+import { compareStableChannelVersions, isStableVersion } from "../releases/semver.ts";
 
 function tagNameFor(record: ReleaseRecord): string {
   if (record.tagName) return record.tagName;
@@ -47,7 +46,7 @@ export function toReleaseInfo(record: ReleaseRecord, baseUrl: string): ReleaseIn
     tagName: tagNameFor(record),
     publishedAt: record.publishedAt ?? record.createdAt,
     isLatest: false,
-    isPrerelease: !isStableRelease(record),
+    isPrerelease: record.channel !== "stable" || !isStableVersion(record.version),
     releaseNotesUrl: record.releaseNotesUrl ?? `${baseUrl}/${record.app}/${record.category}/`,
     assets,
     category: record.category,
@@ -56,14 +55,6 @@ export function toReleaseInfo(record: ReleaseRecord, baseUrl: string): ReleaseIn
 
 export const RELEASE_CATEGORIES = ["desktop", "android", "ios"] as const;
 
-export function isStableVersion(version: string): boolean {
-  return /^\d+\.\d+\.\d+(?:\+[0-9A-Za-z.-]+)?$/.test(version);
-}
-
-export function isStableRelease(record: ReleaseRecord): boolean {
-  return record.channel === "stable" && isStableVersion(record.version);
-}
-
 export function newestStableRelease(
   records: ReleaseRecord[],
   category: ReleaseCategory,
@@ -71,10 +62,15 @@ export function newestStableRelease(
   return records
     .filter(
       (record) =>
-        record.status === "published" && record.category === category && isStableRelease(record),
+        record.status === "published" &&
+        record.category === category &&
+        record.channel === "stable",
     )
     .toSorted(
-      (a, b) => compareSemver(b.version, a.version) || b.createdAt.localeCompare(a.createdAt),
+      (a, b) =>
+        compareStableChannelVersions(b.version, a.version) ||
+        b.createdAt.localeCompare(a.createdAt) ||
+        b.id.localeCompare(a.id),
     )
     .at(0);
 }
@@ -101,10 +97,17 @@ export async function buildManifestFromRecords(
   baseUrl: string,
 ): Promise<ReleasesManifest | null> {
   const published = records.filter((record) => record.status === "published");
+  const latest = new Map(
+    RELEASE_CATEGORIES.map((category) => [
+      category,
+      newestStableRelease(published, category)?.version,
+    ]),
+  );
   return published.length
     ? summarizeReleases(
         app,
         published.map((record) => toReleaseInfo(record, baseUrl)),
+        (release) => latest.get(release.category as ReleaseCategory) === release.version,
       )
     : null;
 }
@@ -122,7 +125,7 @@ export function summarizeReleases(
   function latest(category: ReleaseCategory): ReleaseInfo | undefined {
     const release = releases
       .filter((entry) => entry.category === category && eligibleForLatest(entry))
-      .toSorted((a, b) => compareSemver(b.version, a.version))
+      .toSorted((a, b) => compareStableChannelVersions(b.version, a.version))
       .at(0);
     if (release) release.isLatest = true;
     return release;
@@ -166,16 +169,15 @@ function pickDesktopAsset(
 
 function toPlatformAsset(
   record: ReleaseRecord,
-  asset: ReleaseRecord["assets"][number],
+  asset: ReleaseRecord["assets"][number] | undefined,
   baseUrl: string,
-): PlatformAssetInfo {
-  const slug = desktopLatestSlug(asset.platform, asset.arch);
+  slug: string,
+): PlatformAssetInfo | undefined {
+  if (!asset) return undefined;
   return {
     version: record.version,
     fileName: asset.fileName,
-    downloadUrl: slug
-      ? `${baseUrl}${routes.desktopLatest(record.app, slug)}`
-      : `${baseUrl}${routes.asset(record.app, record.category, record.version, asset.fileName)}`,
+    downloadUrl: `${baseUrl}${routes.desktopLatest(record.app, slug)}`,
     sizeBytes: asset.sizeBytes,
     sha256: asset.sha256,
   };
@@ -241,14 +243,14 @@ export async function buildVersionManifestFromRecords(
       version: desktop.version,
       releaseNotesUrl: desktop.releaseNotesUrl,
       assets: {
-        macos_arm64: macArmAsset ? toPlatformAsset(desktop, macArmAsset, baseUrl) : undefined,
-        macos_x64: macX64Asset ? toPlatformAsset(desktop, macX64Asset, baseUrl) : undefined,
-        windows_x64: winX64 ? toPlatformAsset(desktop, winX64, baseUrl) : undefined,
-        windows_arm64: winArm ? toPlatformAsset(desktop, winArm, baseUrl) : undefined,
-        linux_appimage: linuxX64 ? toPlatformAsset(desktop, linuxX64, baseUrl) : undefined,
-        linux_appimage_arm64: linuxArm ? toPlatformAsset(desktop, linuxArm, baseUrl) : undefined,
-        linux_deb: debX64 ? toPlatformAsset(desktop, debX64, baseUrl) : undefined,
-        linux_deb_arm64: debArm ? toPlatformAsset(desktop, debArm, baseUrl) : undefined,
+        macos_arm64: toPlatformAsset(desktop, macArmAsset, baseUrl, "macos"),
+        macos_x64: toPlatformAsset(desktop, macX64Asset, baseUrl, "macos-x64"),
+        windows_x64: toPlatformAsset(desktop, winX64, baseUrl, "windows"),
+        windows_arm64: toPlatformAsset(desktop, winArm, baseUrl, "windows-arm64"),
+        linux_appimage: toPlatformAsset(desktop, linuxX64, baseUrl, "linux"),
+        linux_appimage_arm64: toPlatformAsset(desktop, linuxArm, baseUrl, "linux-arm64"),
+        linux_deb: toPlatformAsset(desktop, debX64, baseUrl, "linux-deb"),
+        linux_deb_arm64: toPlatformAsset(desktop, debArm, baseUrl, "linux-deb-arm64"),
       },
     };
   }

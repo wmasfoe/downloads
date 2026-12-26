@@ -29,13 +29,11 @@ depend on it. Both packages live in this monorepo and are currently unpublished 
 
 The flow is **register → upload directly to R2 → complete**:
 
-1. `POST /api/publish/:app/releases` records the version and returns one presigned R2 URL per file.
-2. The client `PUT`s each file straight to R2. Bytes never pass through the Worker — its inbound
-   request limit is 100 MB on Free/Pro zones, and the current AppImage is already 92 MB.
-3. `POST /api/publish/:app/releases/:id/complete` verifies every object exists in R2, records its size
-   and available checksum, marks the version as published and purges the edge cache.
-
-Because the Worker only handles metadata, publishing cost is independent of artifact size.
+1. `POST /api/publish/:app/releases` records a draft and returns one presigned R2 staging URL per file.
+2. The client `PUT`s each file straight to R2, outside the Worker's HTTP request body limit.
+3. `POST /api/publish/:app/releases/:id/complete` streams each staged object into a Worker-owned R2
+   key and verifies its SHA-256. D1 commits the complete set of new object keys and the published
+   status together. A retry of the same completed generation returns its existing record.
 
 ### From GitHub Actions
 
@@ -214,9 +212,16 @@ The Worker additionally keeps serving the pre-record legacy routes (`/releases`,
 
 ### Pointer assets
 
-`updater.json`, `install.sh` and `install.ps1` are published as normal versioned assets, and on
-publish they are copied to `/<app>/desktop/...` — but only when the release is the newest stable of
-its category. Backfilling an old version never moves the pointer backwards.
+`updater.json`, `install.sh` and `install.ps1` are versioned assets. The fixed desktop routes resolve
+them from the same stable release as `latest`. The installer routes also accept the historical
+filenames `install-md-editor.sh` and `install-md-editor.ps1` within that release. The highest final
+version in the stable channel wins. If the stable channel has only prereleases, the highest one by
+SemVer wins. Use `beta` for releases that should stay out of the fixed routes.
+
+Yanking the selected release makes the fixed routes resolve the previous eligible publication. If
+the selected release omits a file or its object is missing, that route returns `404`. The Worker
+resolves release state on each request, and record-backed public responses use `Cache-Control:
+no-store` on both distribution domains.
 
 ## Publish API
 
@@ -227,14 +232,16 @@ All endpoints are `Cache-Control: no-store`, carry no CORS headers, and require
 | :-------------------------------------------------------------- | :---------------------------------------------------------- |
 | `POST /api/publish/:app/releases`                               | Register (or re-register) a draft and get presigned uploads |
 | `POST /api/publish/:app/releases/:id/complete`                  | Verify uploads and publish                                  |
-| `DELETE /api/publish/:app/releases/:id`                         | Yank a release (kept resolvable, hidden from listings)      |
+| `DELETE /api/publish/:app/releases/:id`                         | Yank a release and remove it from public listings and URLs  |
 | `GET /api/publish/:app/releases/:id`                            | Inspect a release                                           |
 | `POST /api/publish/:app/purge`                                  | Purge that app's edge cache                                 |
 | `GET/POST /api/admin/apps`                                      | List / register applications (admin token)                  |
 | `GET/POST /api/admin/apps/:app/tokens`, `DELETE .../tokens/:id` | Mint / list / revoke publish tokens                         |
 
-Re-registering the same `(app, version, category, channel)` returns the same draft with fresh upload
-URLs, so a timed-out CI job can simply retry. Publishing an already published version returns `409`.
+Re-registering an unchanged draft returns the same generation and fresh upload URLs. Changing a
+draft issues a new release ID, and the old ID returns `409`. A public `(app, category, version)` URL
+belongs to a single publication channel. Registering an already published or yanked version, or
+trying to register it in a second channel, returns `409`.
 
 ## Data model
 
@@ -245,10 +252,10 @@ D1 (`inkpoint-download-analytics`) holds four tables plus the download counters:
 - `releases` — `draft → published → yanked`, unique per `(app, version, category, channel)`.
 - `release_assets` — one row per file, with the R2 object key, platform, arch, size and checksum.
 
-Release records are the source of truth for the public listings. When an app has no records yet, the
-Worker falls back to the legacy chain (R2 `releases.json` → GitHub Release API → the snapshot in
-`apps/worker/src/fallback-releases.json`). That fallback exists only for versions published before
-the record store; new code should not add heuristics to it.
+Inkpoint's public history merges published D1 records with its legacy history by category and
+version. The Worker may consult the legacy sources for an unclaimed Inkpoint version after a
+successful D1 lookup. Draft and yanked versions never expose legacy R2 bytes for the same release
+coordinate. New apps start with empty manifests and use their own D1 records for all downloads.
 
 ## Deploying the Worker
 
@@ -293,8 +300,8 @@ credentials before it can sign uploads.
    nothing breaks, new releases just cannot be published.
 4. **Register the app and mint a token** (see _Onboarding a new app_ above).
 5. **Store the token as `DOWNLOAD_CENTER_TOKEN`** in the app repository's Actions secrets.
-6. **Publish one small release** and confirm it appears at `/api/<app>/releases`. This is the only
-   step that exercises a real presigned `PUT` against R2; the test suite stops at the signature.
+6. **Publish one small release** against the intended R2 endpoint. Exercise the presigned `PUT`,
+   finish the release, and confirm both the history entry and downloaded bytes.
 7. Before the first record-backed release for an existing app, verify that the version catalog,
    mobile manifests, package URLs and fixed updater and installer addresses retain their legacy
    contents. Plan the historical data migration and rollback with the Worker rollout.

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AppVersionManifest, ReleasesManifest } from "@inkpoint/downloads-contract";
 import { handleRequest } from "../src/router.ts";
 import { defaultPurgeUrls } from "../src/router/purge.ts";
 import { registerApp } from "../src/records/apps.ts";
@@ -111,7 +112,7 @@ describe("public read state and isolation", () => {
     const history = await get(env, "/api/otherapp/history");
     expect(await history.json()).toMatchObject({ app: "otherapp", total: 0, releases: [] });
     const version = await get(env, "/api/otherapp/version.json");
-    expect(Object.keys(await version.json()).sort()).toEqual(["app", "updatedAt"]);
+    expect(Object.keys(await version.json()).toSorted()).toEqual(["app", "updatedAt"]);
     for (const path of [
       "/otherapp/desktop/install.sh",
       "/otherapp/desktop/updater.json",
@@ -123,7 +124,7 @@ describe("public read state and isolation", () => {
       "/api/stranger/releases",
       "/stranger/",
     ]) {
-      expect((await get(env, path)).status, path).toBe(404);
+      expect({ path, status: (await get(env, path)).status }).toEqual({ path, status: 404 });
     }
     expect(fetch).not.toHaveBeenCalled();
   });
@@ -146,10 +147,41 @@ describe("public read state and isolation", () => {
       "/inkpoint/desktop/0.10.2/Inkpoint_0.10.2_aarch64.dmg",
       "/api/otherapp/releases",
     ]) {
-      expect((await get(env, path)).status, path).toBe(503);
+      expect({ path, status: (await get(env, path)).status }).toEqual({ path, status: 503 });
     }
     expect(getObject).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("serves an unversioned Inkpoint Android APK on both domains only when D1 has no Android records", async () => {
+    const { env, bucket, db, release } = setup();
+    await bucket.put("inkpoint/android/latest.apk", "legacy fixed apk");
+    await bucket.put("otherapp/android/latest.apk", "isolated fixed apk");
+
+    for (const origin of [OLD, NEW]) {
+      const apk = await get(env, "/inkpoint/android/latest", origin);
+      expect(apk.status).toBe(200);
+      expect(apk.headers.get("Cache-Control")).toBe("no-store");
+      expect(apk.headers.get("Content-Type")).toBe("application/vnd.android.package-archive");
+      expect(await apk.text()).toBe("legacy fixed apk");
+      expect((await get(env, "/otherapp/android/latest", origin)).status).toBe(404);
+    }
+
+    const id = await release("inkpoint", "1.0.0", "android", { status: "draft" });
+    for (const origin of [OLD, NEW]) {
+      expect((await get(env, "/inkpoint/android/latest", origin)).status).toBe(404);
+    }
+    await db
+      .prepare("UPDATE releases SET status = 'published', published_at = created_at WHERE id = ?")
+      .bind(id)
+      .run();
+    for (const origin of [OLD, NEW]) {
+      expect((await get(env, "/inkpoint/android/latest", origin)).status).toBe(404);
+    }
+    await db.prepare("UPDATE releases SET status = 'yanked' WHERE id = ?").bind(id).run();
+    for (const origin of [OLD, NEW]) {
+      expect((await get(env, "/inkpoint/android/latest", origin)).status).toBe(404);
+    }
   });
 
   it("merges the old mobile catalog, deduplicates by category and keeps tombstones authoritative", async () => {
@@ -172,12 +204,9 @@ describe("public read state and isolation", () => {
     await release("inkpoint", "5.0.0", "desktop", {
       files: [["Desktop.dmg", "macos-arm64", "arm64", "dmg"]],
     });
-    const history = await (await get(env, "/api/inkpoint/releases")).json();
+    const history = await (await get(env, "/api/inkpoint/releases")).json<ReleasesManifest>();
     expect(
-      history.releases.filter(
-        (entry: { version: string; category: string }) =>
-          entry.version === "0.2.1" && entry.category === "android",
-      ),
+      history.releases.filter((entry) => entry.version === "0.2.1" && entry.category === "android"),
     ).toHaveLength(1);
     expect(history.releases).not.toEqual(
       expect.arrayContaining([expect.objectContaining({ version: "0.21.2" })]),
@@ -191,7 +220,7 @@ describe("public read state and isolation", () => {
       ios: { ipa: { unsigned: true } },
     });
     expect((await get(env, "/inkpoint/desktop/0.21.2/")).status).toBe(404);
-    const ios = await (await get(env, "/api/inkpoint/releases/ios")).json();
+    const ios = await (await get(env, "/api/inkpoint/releases/ios")).json<ReleasesManifest>();
     expect(ios.releases).toEqual([expect.objectContaining({ isPrerelease: true, isLatest: true })]);
     const details = await get(env, "/inkpoint/android/0.2.1/");
     expect(await details.text()).toContain("New%20App.apk");
@@ -222,7 +251,7 @@ describe("public read state and isolation", () => {
       "/otherapp/desktop/3.0.0-beta.1/%broken",
       "/otherapp/desktop/macos/latest",
     ])
-      expect((await get(env, path)).status, path).toBe(404);
+      expect({ path, status: (await get(env, path)).status }).toEqual({ path, status: 404 });
   });
 
   it("marks the same highest stable version in both manifests and refuses older or wrong-platform assets", async () => {
@@ -242,7 +271,7 @@ describe("public read state and isolation", () => {
       "/api/otherapp/desktop/releases",
       "/api/otherapp/releases/desktop.json",
     ]) {
-      const history = await (await get(env, path)).json();
+      const history = await (await get(env, path)).json<ReleasesManifest>();
       expect(history.latestDesktopVersion).toBe("9.10.0+build.5");
       expect(history.releases.filter((entry: { isLatest: boolean }) => entry.isLatest)).toEqual([
         expect.objectContaining({ version: "9.10.0+build.5" }),
@@ -252,6 +281,37 @@ describe("public read state and isolation", () => {
     expect((await get(env, "/otherapp/desktop/windows/latest")).status).toBe(404);
     expect((await get(env, "/otherapp/desktop/macos-x64/latest")).status).toBe(404);
     expect((await get(env, "/otherapp/desktop/invalid/latest")).status).toBe(404);
+  });
+
+  it("uses consistent stable-channel prerelease ordering and platform links", async () => {
+    const { env, release } = setup();
+    for (const version of ["2.0.0-rc.2", "2.0.0-rc.10"]) {
+      await release("otherapp", version, "desktop", {
+        files: [
+          ["mac-arm64.dmg", "macos-arm64", "arm64", `arm ${version}`],
+          ["mac-universal.dmg", "macos-arm64", "universal", `universal ${version}`],
+          ["install-md-editor.sh", "other", "none", version],
+        ],
+      });
+    }
+    for (const origin of [OLD, NEW]) {
+      const history = await (
+        await get(env, "/api/otherapp/releases", origin)
+      ).json<ReleasesManifest>();
+      expect(history.latestDesktopVersion).toBe("2.0.0-rc.10");
+      const manifest = await (
+        await get(env, "/api/otherapp/version.json", origin)
+      ).json<AppVersionManifest>();
+      expect(manifest.desktop?.version).toBe("2.0.0-rc.10");
+      expect(manifest.desktop?.assets.macos_x64).toMatchObject({
+        fileName: "mac-universal.dmg",
+        downloadUrl: `${origin}/otherapp/desktop/macos-x64/latest`,
+      });
+      expect(await (await get(env, "/otherapp/desktop/macos-x64/latest", origin)).text()).toBe(
+        "universal 2.0.0-rc.10",
+      );
+      expect(await (await get(env, "/otherapp/install.sh", origin)).text()).toBe("2.0.0-rc.10");
+    }
   });
 
   it("rolls back updater, scripts and latest together on both domains and bypasses stale cache", async () => {
@@ -284,7 +344,10 @@ describe("public read state and isolation", () => {
         }
         for (const path of ["/desktop/updater", "/inkpoint/desktop/updater.json"]) {
           const response = await get(env, path, origin);
-          const body = await response.json();
+          const body = await response.json<{
+            version: string;
+            platforms: Record<string, { url: string }>;
+          }>();
           expect(body.version).toBe(version);
           expect(body.platforms.local.url).toBe(
             `${origin}/inkpoint/desktop/${version}/Inkpoint.app.tar.gz?q=1#sig`,
@@ -293,7 +356,9 @@ describe("public read state and isolation", () => {
             "https://third-party.test/files/asset?download=1#sig",
           );
         }
-        const history = await (await get(env, "/api/inkpoint/history.json", origin)).json();
+        const history = await (
+          await get(env, "/api/inkpoint/history.json", origin)
+        ).json<ReleasesManifest>();
         expect(history.latestDesktopVersion).toBe(version);
       }
     };
@@ -331,7 +396,7 @@ describe("public read state and isolation", () => {
       "/inkpoint/desktop/updater.json",
       "/inkpoint/install.sh",
     ])
-      expect((await get(env, path)).status, path).toBe(404);
+      expect({ path, status: (await get(env, path)).status }).toEqual({ path, status: 404 });
   });
 
   it("purges app-scoped aliases on both domains and refuses an unconfigured legacy purge", async () => {

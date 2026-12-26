@@ -6,21 +6,11 @@ import {
 } from "../../distribution/object-responses.ts";
 import { selectDesktopManifestAsset } from "../../distribution/platform-assets.ts";
 import { getDb, LEGACY_APP_ID } from "../../records/apps.ts";
+import { desktopSlug, findLatestAsset, matchDesktopSlot } from "../../records/manifest.ts";
+import { lookupStableRelease, lookupVersionAsset } from "../../records/releases.ts";
 import {
-  desktopSlug,
-  findLatestAsset,
-  matchDesktopSlot,
-  summarizeReleases,
-} from "../../records/manifest.ts";
-import {
-  lookupStableAsset,
-  lookupStableRelease,
-  lookupVersionAsset,
-} from "../../records/releases.ts";
-import {
-  isLegacyLatestEligible,
+  buildReleasesManifest,
   legacyVersion,
-  loadLegacyReleases,
   readLegacyVersion,
 } from "../../releases/manifest.ts";
 import { readError, type RouterContext } from "../context.ts";
@@ -138,12 +128,12 @@ async function serveLegacyLatest(
   const publishedVersion = manifest?.[category]?.version;
   const version = publishedVersion && legacyVersion(publishedVersion);
   const filename = metadata?.fileName;
-
-  if (
+  const canReadVersion =
     version &&
-    filename &&
-    (!db || (await lookupVersionAsset(db, app, category, version, filename)).kind === "missing")
-  ) {
+    (!db ||
+      (await lookupVersionAsset(db, app, category, version, filename ?? "")).kind === "missing");
+
+  if (canReadVersion && filename) {
     const keys = [`${app}/${category}/${version}/${filename}`];
     if (category === "android") {
       keys.push(
@@ -167,12 +157,14 @@ async function serveLegacyLatest(
 
   // The old aliases can be used with matching version metadata, or in the legacy-only
   // configuration where there are no D1-managed publishes or withdrawals.
-  if (
-    !db ||
-    (version &&
-      filename &&
-      (await lookupVersionAsset(db, app, category, version, filename)).kind === "missing")
-  ) {
+  const unversionedLegacy =
+    !version &&
+    (!db ||
+      !(await db
+        .prepare("SELECT 1 FROM releases WHERE app_id = ? AND category = ? LIMIT 1")
+        .bind(app, category)
+        .first()));
+  if ((canReadVersion && filename) || unversionedLegacy) {
     const aliases =
       category === "desktop"
         ? (LEGACY_DESKTOP_ALIASES[slug] ?? []).map((key) => `${app}/desktop/${key}`)
@@ -180,7 +172,7 @@ async function serveLegacyLatest(
           ? [`${app}/android/latest.apk`]
           : [];
     const alias = aliases[0]?.split("/").at(-1);
-    if (alias && (!version || filename)) {
+    if (alias) {
       const hit = await serveFirstR2BucketObject(env.RELEASE_BUCKET, aliases, request, {
         customFileName: `${app}-${slug}-${alias}`,
         contentType: getMimeType(alias),
@@ -195,8 +187,8 @@ async function serveLegacyLatest(
     }
   }
 
-  const history = await loadLegacyReleases(githubRepo, env, url.origin, manifest);
-  const latest = summarizeReleases(app, history, isLegacyLatestEligible).releases.find(
+  const history = await buildReleasesManifest(app, githubRepo, env, url.origin);
+  const latest = history.releases.find(
     (release) => release.category === category && release.isLatest,
   );
   const asset = latest?.assets.find((entry) => {
@@ -245,26 +237,20 @@ async function serveInstallScript(
     ? "text/plain; charset=utf-8"
     : "text/x-shellscript; charset=utf-8";
   const options = { customFileName: fileName, contentType, isImmutable: false };
-  const current = db ? await lookupStableAsset(db, app, "desktop", fileName) : undefined;
+  const current = db ? await lookupStableRelease(db, app, "desktop") : undefined;
   if (current?.kind === "found") {
+    const assets = current.release.assets;
+    const asset =
+      assets.find((item) => item.fileName === fileName) ??
+      assets.find((item) => item.fileName === alias);
+    if (!asset) return readError("Install script not found");
     return (
-      (await serveR2BucketObject(env.RELEASE_BUCKET, current.asset.objectKey, request, options)) ??
+      (await serveR2BucketObject(env.RELEASE_BUCKET, asset.objectKey, request, options)) ??
       readError("Install script not found")
     );
   }
-  if (app !== LEGACY_APP_ID) return readError("Install script not found");
-  if (current?.kind === "blocked") {
-    const alternate = db && (await lookupStableAsset(db, app, "desktop", alias));
-    if (alternate?.kind !== "found") return readError("Install script not found");
-    return (
-      (await serveR2BucketObject(
-        env.RELEASE_BUCKET,
-        alternate.asset.objectKey,
-        request,
-        options,
-      )) ?? readError("Install script not found")
-    );
-  }
+  if (app !== LEGACY_APP_ID || current?.kind === "blocked")
+    return readError("Install script not found");
 
   const keys = [
     `${app}/desktop/${fileName}`,

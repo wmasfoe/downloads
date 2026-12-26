@@ -36,3 +36,12 @@ export function compareSemver(a: string, b: string): number {
   }
   return leftPre.length - rightPre.length;
 }
+
+export function isStableVersion(version: string): boolean {
+  return /^\d+\.\d+\.\d+(?:\+[0-9A-Za-z.-]+)?$/.test(version);
+}
+
+/** Stable-channel prereleases are eligible until a final version is available. */
+export function compareStableChannelVersions(a: string, b: string): number {
+  return Number(isStableVersion(a)) - Number(isStableVersion(b)) || compareSemver(a, b);
+}

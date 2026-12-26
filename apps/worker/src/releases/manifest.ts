@@ -7,14 +7,14 @@ import {
   type ReleaseAssetInfo,
   type ReleaseCategory,
   type ReleaseInfo,
+  type ReleaseRecord,
   type ReleasesManifest,
 } from "@inkpoint/downloads-contract";
 import { fetchAllGitHubReleases } from "../distribution/github-releases.ts";
 import { getDb, LEGACY_APP_ID } from "../records/apps.ts";
 import {
   buildVersionManifestFromRecords,
-  isStableRelease,
-  isStableVersion,
+  newestStableRelease,
   RELEASE_CATEGORIES,
   summarizeReleases,
   toReleaseInfo,
@@ -24,24 +24,10 @@ import { rewriteDistributionUrl } from "../router/purge.ts";
 import { formatBytes } from "../shared/format-bytes.ts";
 import type { Env } from "../types.ts";
 import fallbackManifest from "../fallback-releases.json";
+import { isStableVersion } from "./semver.ts";
 
 const VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const SNAPSHOT = fallbackManifest as ReleasesManifest;
-
-export function isSnapshotAsset(
-  category: ReleaseCategory,
-  version: string,
-  fileName: string,
-): boolean {
-  return SNAPSHOT.releases.some(
-    (release) =>
-      release.category === category &&
-      release.version === version &&
-      release.assets.some(
-        (asset) => asset.fileName === fileName || `${asset.fileName}.zsync` === fileName,
-      ),
-  );
-}
 
 export function legacyVersion(value: string): string | undefined {
   const version = value.replace(/^(?:(?:desktop|android|mobile|ios-ipa)-)?v/i, "");
@@ -55,15 +41,7 @@ function releaseKey(category: string | undefined, version: string): string {
 async function readStoredJson<T>(env: Env, key: string): Promise<T | undefined> {
   const object = await env.RELEASE_BUCKET?.get(key);
   if (!object) return undefined;
-  try {
-    return JSON.parse(
-      typeof object.text === "function"
-        ? await object.text()
-        : await new Response(object.body).text(),
-    ) as T;
-  } catch {
-    return undefined;
-  }
+  return JSON.parse(await object.text()) as T;
 }
 
 export async function readLegacyVersion(env: Env): Promise<AppVersionManifest | undefined> {
@@ -251,9 +229,19 @@ export async function loadLegacyReleases(
   return [...releases.values()];
 }
 
-async function buildCatalog(app: string, githubRepo: string, env: Env, origin: string) {
+async function readCatalogRecords(app: string, env: Env): Promise<ReleaseRecord[]> {
   const db = getDb(env);
-  const records = db ? await listAppReleases(db, app) : [];
+  return db ? listAppReleases(db, app) : [];
+}
+
+async function buildCatalog(
+  app: string,
+  githubRepo: string,
+  env: Env,
+  origin: string,
+  records: ReleaseRecord[],
+  legacy: AppVersionManifest | undefined,
+) {
   const claimed = new Map<string, (typeof records)[number]>();
   for (const record of records) {
     const key = releaseKey(record.category, record.version);
@@ -265,20 +253,45 @@ async function buildCatalog(app: string, githubRepo: string, env: Env, origin: s
   }
   const authoritative = new Set(
     records
-      .filter((record) => record.status !== "draft" && isStableRelease(record))
+      .filter(
+        (record) =>
+          record.channel === "stable" && (record.status === "published" || record.publishedAt),
+      )
       .map((record) => record.category),
   );
-  const legacy = app === LEGACY_APP_ID ? await readLegacyVersion(env) : undefined;
   if (app === LEGACY_APP_ID) {
     for (const release of await loadLegacyReleases(githubRepo, env, origin, legacy)) {
       const key = releaseKey(release.category, release.version);
       if (!claimed.has(key)) releases.set(key, release);
     }
   }
+  const activeRecords = [...claimed.values()];
+  const currentByCategory = new Map(
+    RELEASE_CATEGORIES.map((category) => [
+      category,
+      newestStableRelease(activeRecords, category)?.version,
+    ]),
+  );
+  const preferredLegacy = new Map(
+    RELEASE_CATEGORIES.map((category) => {
+      const metadata = legacy?.[category];
+      const version = metadata && legacyVersion(metadata.version);
+      return [
+        category,
+        version && !claimed.has(releaseKey(category, version)) && isStableVersion(version)
+          ? version
+          : undefined,
+      ];
+    }),
+  );
   const manifest = summarizeReleases(app, [...releases.values()], (release) => {
-    if (claimed.has(releaseKey(release.category, release.version))) return !release.isPrerelease;
+    const category = release.category as ReleaseCategory;
+    if (authoritative.has(category)) return currentByCategory.get(category) === release.version;
+    const preferred = preferredLegacy.get(category);
     return (
-      !authoritative.has(release.category as ReleaseCategory) && isLegacyLatestEligible(release)
+      isLegacyLatestEligible(release) &&
+      (!preferred || preferred === release.version) &&
+      !claimed.has(releaseKey(category, release.version))
     );
   });
   for (const category of RELEASE_CATEGORIES) {
@@ -290,7 +303,7 @@ async function buildCatalog(app: string, githubRepo: string, env: Env, origin: s
         : origin + (category === "android" ? routes.androidLatest(app) : routes.iosLatest(app));
     if (category === "ios") summary.platformLabel = "iOS · 未签名 IPA（自签安装）";
   }
-  return { manifest, records, legacy };
+  return manifest;
 }
 
 export async function buildReleasesManifest(
@@ -299,7 +312,9 @@ export async function buildReleasesManifest(
   env: Env,
   origin: string,
 ): Promise<ReleasesManifest> {
-  return (await buildCatalog(app, githubRepo, env, origin)).manifest;
+  const records = await readCatalogRecords(app, env);
+  const legacy = app === LEGACY_APP_ID ? await readLegacyVersion(env) : undefined;
+  return buildCatalog(app, githubRepo, env, origin, records, legacy);
 }
 
 type DesktopAssets = NonNullable<AppVersionManifest["desktop"]>["assets"];
@@ -342,9 +357,12 @@ export async function buildVersionManifest(
   env: Env,
   origin: string,
 ): Promise<AppVersionManifest> {
-  const { manifest, records, legacy } = await buildCatalog(app, githubRepo, env, origin);
+  const records = await readCatalogRecords(app, env);
+  const legacy = app === LEGACY_APP_ID ? await readLegacyVersion(env) : undefined;
+  if (records.length === 0 && legacy) return rewriteVersionAssetUrls({ ...legacy, app }, origin);
+  const manifest = await buildCatalog(app, githubRepo, env, origin, records, legacy);
   const selected = await buildVersionManifestFromRecords(app, records, origin);
-  const result: AppVersionManifest = { app, updatedAt: manifest.updatedAt, ...selected };
+  const result: AppVersionManifest = { ...selected, app, updatedAt: manifest.updatedAt };
   const desktop = manifest.releases.find(
     (release) => release.category === "desktop" && release.isLatest,
   );
@@ -385,7 +403,10 @@ export async function buildVersionManifest(
             ipa: ipa ? { ...legacyPlatformAsset(ios, ipa), unsigned: true } : undefined,
           };
   }
+  return rewriteVersionAssetUrls(result, origin);
+}
 
+function rewriteVersionAssetUrls(result: AppVersionManifest, origin: string): AppVersionManifest {
   const rewrite = (asset: PlatformAssetInfo): void => {
     if (asset.downloadUrl) asset.downloadUrl = rewriteDistributionUrl(asset.downloadUrl, origin);
   };

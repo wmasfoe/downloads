@@ -116,7 +116,13 @@ export function createDownloadCenter(options: DownloadCenterOptions): DownloadCe
     ...createDownloadCenterReader({ baseUrl, fetch: fetchImpl, retries, retryDelayMs }),
     createRelease: (app, request) => call(routes.publishReleases(app), "POST", request),
     completeRelease: (app, releaseId) => call(routes.completeRelease(app, releaseId), "POST"),
-    yankRelease: (app, releaseId) => call(routes.yankRelease(app, releaseId), "DELETE"),
+    async yankRelease(app, releaseId) {
+      const { release } = await call<{ release: ReleaseRecord }>(
+        routes.yankRelease(app, releaseId),
+        "DELETE",
+      );
+      return release;
+    },
     purge: (app) => call(routes.publishPurge(app), "POST"),
 
     async publish(publishOptions) {

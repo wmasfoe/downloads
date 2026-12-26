@@ -9,8 +9,10 @@
 ## 历史核对与首发门槛
 
 - 在写入第一条正式发布记录前，导出 `inkpoint/releases.json`、`inkpoint/version.json`、`inkpoint/desktop/updater.json`、`inkpoint/desktop/install.sh`、`inkpoint/desktop/install.ps1`，以及 AI 清单、签名和版本化对象键清单。记录每个关键对象的长度和摘要，保存已发布客户端可访问的 URL、各平台、版本及指针关系。
+- 对空库和含旧 `releases`、`release_assets` 及统计记录的库分别预演 D1 迁移。`0004_release_upload_generations.sql` 为现有表追加字段，已发布记录保留原 ID 和对象键，存量草稿必须重新登记以换取新 ID 和暂存上传地址。切换前暂停旧发布端并等旧上传地址过期，或先确认旧上传权限已撤销。迁移本身不会撤销已经签发的旧上传地址。
 - 将旧 HTTP 返回与候选 Worker 的返回按版本、分类、平台和文件逐项比较。检查历史列表和旧版本详情、移动端最后发布版本、二进制直链、各端 latest、安装脚本、插件及历史入口。旧对象能直接下载只证明字节仍可访问。目录和版本 API 仍需核对历史与新记录的合并结果。
 - 首次正式试发前在隔离环境验证完整签名套件、真实 R2 PUT、发布重试、撤回、频道隔离和固定 updater、脚本指针的一致性。预发布显式指定 `beta`，并核对其版本化下载与稳定指针。保留 GitHub Release、tap 和 AppImage zsync 的独立发布路径。
+- 在两个域预热 history、version、updater、latest 和安装脚本后完成发布，再撤回并重新验证所有入口。公开读取会实时核对 D1 状态，记录驱动响应带 `no-store`。旧缓存条目的清理由两个域的实际请求验证，部署切换时还须在各地区核查缓存。
 - 桌面 updater 保留 `https://raw.githubusercontent.com/wmasfoe/homebrew-tap/main/md-editor-latest.json` 作为独立备用端点。备用清单中的包 URL 应直达可访问的 GitHub Release，并与各平台的签名相配。首端点返回可接受的清单后，缺平台、下载失败或验签失败可能仍停留在首端点。验收需分别模拟首端点不可达、备用源可达，以及首端点已选包的失败场景。[已核对的 tap 清单](https://github.com/wmasfoe/homebrew-tap/blob/8c221516df40e0c9eef7b65d508fa4da273e1961/md-editor-latest.json)
 
 ## AI 运行时双域
@@ -30,7 +32,7 @@
 
 1. 暂停新发布、部署工作流和域名调整，登记最后一组一致的发布状态。保留新旧版本化对象和 D1 数据。
 2. 回到已记录的兼容 Worker 版本，保持该版本能读取原 R2 键。如果只回滚新域运行时，选择上一份已验证的新域清单修订，或取消新域配置并维持旧域直服。已迁到新域的客户端仍需要在其固定域上取得匹配的签名清单和归档。
-3. 恢复同一发布状态的 R2 history、version、updater、安装脚本、tap 清单和安装包引用，再恢复相匹配的运行时清单及签名原字节。旧 Worker 可以保留新增的 D1 表，恢复的 R2 快照须包含期望继续公开的版本。桌面 updater 一般只接受更高版本，回滚服务状态不能让已升级客户端自动降级。
+3. 恢复同一发布状态的 R2 history、version、updater、安装脚本、tap 清单和安装包引用，再恢复相匹配的运行时清单及签名原字节。旧 Worker 可以保留新增的 D1 字段。新记录指向 Worker 独享的对象键，如果回滚目标只读旧键，需要先把选定版本的文件和指针写到回滚目标可读的键并核对摘要。桌面 updater 一般只接受更高版本，已升级客户端需要自己的降级流程。
 4. 按完整 URL 清理两域相关缓存并逐项验收，确认历史、latest、安装、独立 tap、运行时下载和签名都与预期版本一致，再恢复单一部署来源和发版。
 
 ## 验证范围

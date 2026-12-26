@@ -11,10 +11,9 @@ import type {
   ReleasePlatform,
   ReleaseRecord,
 } from "@inkpoint/downloads-contract";
-import { compareSemver } from "../releases/semver.ts";
+import { compareStableChannelVersions } from "../releases/semver.ts";
 import type { AssetRow, ReleaseRow } from "./db.ts";
 import { RecordError, newId, toReleaseRecord } from "./db.ts";
-import { isStableVersion } from "./manifest.ts";
 import { releaseStagingKey } from "./presign.ts";
 
 export interface CreateReleaseAssetInput {
@@ -473,30 +472,23 @@ export async function lookupStableRelease(
   app: string,
   category: ReleaseCategory,
 ): Promise<StableLookup> {
-  const { results } = await db
-    .prepare(
-      `SELECT id, version, status, created_at FROM releases
-      WHERE app_id = ? AND category = ? AND channel = 'stable' AND published_at IS NOT NULL`,
-    )
-    .bind(app, category)
-    .all<Pick<ReleaseRow, "id" | "version" | "status" | "created_at">>();
-  const records = results.filter((row) => isStableVersion(row.version));
+  // Select release state and assets from the same D1 snapshot during publish or yank.
+  const records = await queryReleases(
+    db,
+    "WHERE r.app_id = ? AND r.category = ? AND r.channel = 'stable' " +
+      "AND (r.status = 'published' OR r.published_at IS NOT NULL)",
+    [app, category],
+  );
   if (!records.length) return { kind: "missing" };
   const current = records
-    .filter((row) => row.status === "published")
+    .filter(({ row }) => row.status === "published")
     .toSorted(
-      (a, b) =>
-        compareSemver(b.version, a.version) ||
+      ({ row: a }, { row: b }) =>
+        compareStableChannelVersions(b.version, a.version) ||
         b.created_at.localeCompare(a.created_at) ||
         b.id.localeCompare(a.id),
     )[0];
-  if (!current) return { kind: "blocked" };
-  const [withAssets] = await queryReleases(
-    db,
-    "WHERE r.id = ? AND r.app_id = ? AND r.status = 'published'",
-    [current.id, app],
-  );
-  return withAssets ? { kind: "found", release: serialize(withAssets) } : { kind: "blocked" };
+  return current ? { kind: "found", release: serialize(current) } : { kind: "blocked" };
 }
 
 export async function lookupStableAsset(

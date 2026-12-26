@@ -18,7 +18,6 @@ import { getDb, LEGACY_APP_ID } from "../../records/apps.ts";
 import { lookupVersionAsset } from "../../records/releases.ts";
 import {
   buildReleasesManifest,
-  isSnapshotAsset,
   legacyVersion,
   loadLegacyReleases,
   readLegacyVersion,
@@ -111,7 +110,9 @@ async function serveVersionAsset(
   const decodedVersion = decodePathSegment(rawVersion);
   const version = decodedVersion && legacyVersion(decodedVersion);
   const fileName = decodePathSegment(rawFileName);
-  if (!decodedVersion || !version || !fileName) return readError("Release asset not found");
+  if (!decodedVersion || !version || !fileName) {
+    return readError("Release asset not found");
+  }
 
   const db = getDb(env);
   const record = db ? await lookupVersionAsset(db, app, category, version, fileName) : undefined;
@@ -125,25 +126,11 @@ async function serveVersionAsset(
     if (response.ok) trackDownload(app, version, fileName);
     return response;
   }
-  if (record?.kind === "blocked" || app !== LEGACY_APP_ID)
+  if (record?.kind === "blocked" || app !== LEGACY_APP_ID || !fileName.includes("."))
     return readError("Release asset not found");
 
-  const findLegacyRelease = async () =>
-    (await loadLegacyReleases(githubRepo, env, url.origin, await readLegacyVersion(env))).find(
-      (entry) => entry.category === category && entry.version === version,
-    );
-  const snapshotAsset = isSnapshotAsset(category, version, fileName);
-  // Historical tagged prereleases could ship to R2 without touching either mutable manifest.
-  const taggedPreview =
-    version.split("+", 1)[0].includes("-") &&
-    /^(inkpoint|md-editor)[._ -]/i.test(fileName) &&
-    classifyAssetFile(fileName).category === category;
-  const release = snapshotAsset || taggedPreview ? undefined : await findLegacyRelease();
-  const knownAsset = release?.assets.some(
-    (asset) => asset.fileName === fileName || `${asset.fileName}.zsync` === fileName,
-  );
-  if (!knownAsset && !snapshotAsset && !taggedPreview) return readError("Release asset not found");
-
+  // Historic R2 packages predate the manifests. Their exact key is enough once D1 has
+  // confirmed this Inkpoint release coordinate has never been claimed.
   const keys = [`${app}/${category}/${version}/${fileName}`];
   if (decodedVersion !== version) keys.push(`${app}/${category}/${decodedVersion}/${fileName}`);
   if (category === "desktop") keys.push(`${app}/${version}/${fileName}`);
@@ -156,7 +143,9 @@ async function serveVersionAsset(
     return hit.response;
   }
   if (category === "ios") return readError("Release asset not found");
-  const upstreamRelease = release ?? (await findLegacyRelease());
+  const upstreamRelease = (
+    await loadLegacyReleases(githubRepo, env, url.origin, await readLegacyVersion(env))
+  ).find((entry) => entry.category === category && entry.version === version);
   if (
     !upstreamRelease?.assets.some(
       (asset) => asset.fileName === fileName || `${asset.fileName}.zsync` === fileName,

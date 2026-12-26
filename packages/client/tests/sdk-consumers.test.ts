@@ -134,7 +134,9 @@ beforeAll(async () => {
     }
     if (request.authorization !== `Bearer ${token}`) return json(response, {}, 401);
     if (operation === "purge") return json(response, { purged: [] });
-    if (request.method === "DELETE") return json(response, { status: "yanked" });
+    if (request.method === "DELETE") {
+      return json(response, { release: { id: releaseId, app: second, status: "yanked" } });
+    }
     const id = `rel-${second}`;
     if (operation === "releases" && !releaseId) {
       const status = registrationStatus.shift() ?? 201;

@@ -7,6 +7,7 @@ import {
   buildVersionManifest,
   legacyVersion,
 } from "../../releases/manifest.ts";
+import { compareSemver } from "../../releases/semver.ts";
 import { decodePathSegment, readError, type RouterContext } from "../context.ts";
 import { rewriteDistributionUrl } from "../purge.ts";
 
@@ -47,7 +48,9 @@ export async function handleManifestApiRoutes(
     const category = normalizeCategory(alias);
     return context.readApp(app, async () => {
       const manifest = await buildReleasesManifest(app, githubRepo, env, url.origin);
-      const releases = manifest.releases.filter((entry) => entry.category === category);
+      const releases = manifest.releases
+        .filter((entry) => entry.category === category)
+        .toSorted((a, b) => compareSemver(b.version, a.version));
       return Response.json({ ...manifest, total: releases.length, releases });
     });
   }
