@@ -20,7 +20,7 @@
 - 将旧 HTTP 返回与候选 Worker 的返回按版本、分类、平台和文件逐项比较。检查历史列表和旧版本详情、移动端最后发布版本、二进制直链、各端 latest、安装脚本、插件及历史入口。旧对象能直接下载只证明字节仍可访问。目录和版本 API 仍需核对历史与新记录的合并结果。
 - 如果旧桶只保留 `inkpoint/android/latest.apk` 且没有 Android 版本元数据，首个 stable 草稿和 beta 发布期间，两个域的 Android latest 及别名继续返回旧包。首个 stable 发布完成后接管这些入口，撤回最后一个可用 stable 后入口返回 `404`。
 - 首次正式试发前在隔离环境验证完整签名套件、实际 R2 PUT、同代重试、撤回、频道隔离和固定 updater、脚本指针的一致性。每次 Inkpoint desktop stable 上线前均验证十个 updater 键、六组带签名的 payload、DMG 与两份安装脚本。用临时签名复验缺 Linux `.sig`、把另一组 payload 的签名放入 sidecar、只登记 DMG、错误版本／域／架构、部分 PUT 和并发完成。用终端客户端信任的公钥对实际成品逐个验签。预发布显式指定 `beta`，并核对其版本化下载与稳定指针。保留 GitHub Release、tap 和 AppImage zsync 的独立发布路径。
-- 在两个域预热 history、version、updater、latest 和安装脚本后完成发布，再撤回并重新验证所有入口。公开读取会实时核对 D1 状态，记录驱动响应带 `no-store`。旧缓存条目的清理由两个域的实际请求验证，部署切换时还须在各地区核查缓存。
+- 在两个域预热 history、version、updater、latest 和安装脚本后完成发布，再撤回并重新验证所有入口。公开读取实时核对 D1 状态，绕过旧 Cache API 条目并返回 `no-store`。如需物理清理旧缓存，使用显式 purge 入口。部署切换时在各地区核查实际响应。
 - 桌面 updater 保留 `https://raw.githubusercontent.com/wmasfoe/homebrew-tap/main/md-editor-latest.json` 作为独立备用端点。备用清单中的包 URL 应直达可访问的 GitHub Release，并与各平台的签名相配。首端点返回可接受的清单后，缺平台、下载失败或验签失败可能仍停留在首端点。验收需分别模拟首端点不可达、备用源可达，以及首端点已选包的失败场景。[已核对的 tap 清单](https://github.com/wmasfoe/homebrew-tap/blob/8c221516df40e0c9eef7b65d508fa4da273e1961/md-editor-latest.json)
 
 ## AI 运行时双域

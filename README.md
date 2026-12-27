@@ -33,8 +33,10 @@ The flow is **register → upload directly to R2 → complete**:
 1. `POST /api/publish/:app/releases` records a draft and returns one presigned R2 staging URL per file.
 2. The client `PUT`s each file straight to R2, outside the Worker's HTTP request body limit.
 3. `POST /api/publish/:app/releases/:id/complete` streams each staged object into a Worker-owned R2
-   key and verifies its SHA-256. D1 commits the complete set of new object keys and the published
-   status together. A retry of the same completed generation returns its existing record.
+   key. R2 validates a client-declared SHA-256 during the write. When the request omits it, the
+   Worker computes the digest while streaming. D1 commits the complete set of new object keys and
+   the published status together. A retry of the same completed generation returns its existing
+   record.
 
 ### From GitHub Actions
 

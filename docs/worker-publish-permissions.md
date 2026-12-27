@@ -10,7 +10,7 @@
 | `yank`    | `DELETE /api/publish/:app/releases/:id`，撤回本应用发布或草稿                                                          |
 | 管理凭证  | `/api/admin/apps`、`/api/admin/apps/:app/tokens`、`/api/admin/apps/inkpoint/desktop-baselines`                         |
 
-新令牌省略 `scopes` 时默认为 `publish`。已有令牌从候选 Worker 生效起按数据库中明确登记的权限执行。原 `publish` 单权限令牌可继续预检、登记和完成。发布与撤回成功后，Worker 自动清理相应应用的固定入口缓存。匿名目录和公开资产保持公开，凭证保护的 API 返回 `Cache-Control: no-store`。
+新令牌省略 `scopes` 时默认为 `publish`。已有令牌从候选 Worker 生效起按数据库中明确登记的权限执行。原 `publish` 单权限令牌可继续预检、登记和完成。公开入口实时核对 D1。Inkpoint 发布与撤回成功后会清理当前 Worker 实例的 GitHub 清单缓存。完成接口的 `purgedCount` 为 `0`，旧 Cache API 别名由显式 purge 入口清理。匿名目录和公开资产保持公开，凭证保护的 API 返回 `Cache-Control: no-store`。
 
 ## 凭证轮换
 

@@ -3,8 +3,7 @@
  * @description 测试用 R2 替身：只需要 `put` / `head` / `get` 的语义。
  *
  * 关键在于两件事，缺一条都会让测试与线上行为偏离：
- * - `head()` 返回的对象带 `size` 与 `checksums`：`completeRelease` 正是靠它判断
- *   「文件到底传上来了没有」；
+ * - `head()` 返回的对象带 `size`、`version` 与可选的 `checksums`，供基线审批和可用性检查；
  * - `get()` 返回的对象是 `R2ObjectBody` 的形状（`body` 流 + `writeHttpMetadata` +
  *   `httpEtag`）：下载响应正是靠这些拼出 `Content-Disposition` 与 `ETag`。
  */

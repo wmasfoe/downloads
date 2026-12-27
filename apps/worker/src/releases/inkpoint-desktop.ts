@@ -82,6 +82,7 @@ function assign(script: string, name: string): string | undefined {
 export async function verifyInkpointDesktop(
   bucket: R2Bucket,
   release: ReleaseRecord,
+  objectVersions: ReadonlyMap<string, string>,
 ): Promise<void> {
   const { version } = release;
   const files = new Map(release.assets.map((asset) => [asset.fileName, asset]));
@@ -96,7 +97,11 @@ export async function verifyInkpointDesktop(
     const asset = files.get(file);
     if (!asset || asset.sizeBytes > MAX_TEXT_BYTES) invalid(`missing or oversized ${file}`);
     const object = await bucket.get(asset.objectKey);
-    if (!object || object.size !== asset.sizeBytes) invalid(`missing or changed ${file}`);
+    if (!object) invalid(`missing or changed ${file}`);
+    if (object.size !== asset.sizeBytes || object.version !== objectVersions.get(file)) {
+      await object.body.cancel().catch(() => undefined);
+      invalid(`missing or changed ${file}`);
+    }
     try {
       return new TextDecoder("utf-8", { fatal: true }).decode(await object.arrayBuffer());
     } catch {

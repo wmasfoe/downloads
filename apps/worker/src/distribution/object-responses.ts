@@ -162,9 +162,10 @@ export async function serveR2Object(
   customFileName?: string,
   contentType = "application/octet-stream",
   isImmutable = true,
+  forwardHttpMetadata = true,
 ): Promise<Response> {
   const headers = new Headers();
-  object.writeHttpMetadata(headers);
+  if (forwardHttpMetadata) object.writeHttpMetadata(headers);
   applyR2ResponseHeaders(headers, object.httpEtag, contentType, isImmutable);
 
   if (customFileName) {
@@ -207,24 +208,23 @@ export async function serveR2BucketObject(
   const matchesObject = (object: R2Object): boolean =>
     (!objectVersion || object.version === objectVersion) &&
     (objectSize === undefined || object.size === objectSize);
-  if (!rangeHeader) {
+  // A pinned baseline serves the approved bytes with the release's HTTP metadata.
+  // In particular, an import's Content-Encoding must not reinterpret those bytes.
+  const forwardHttpMetadata = !objectVersion;
+  const serveFullObject = async () => {
     const object = await bucket.get(key);
     return object && matchesObject(object)
-      ? serveR2Object(object, customFileName, contentType, isImmutable)
+      ? serveR2Object(object, customFileName, contentType, isImmutable, forwardHttpMetadata)
       : null;
-  }
+  };
+  if (!rangeHeader) return serveFullObject();
 
   const head = await bucket.head(key);
   if (!head || !matchesObject(head)) {
     return null;
   }
   const parsed = parseRangeHeader(rangeHeader.trim(), head.size);
-  if (!parsed) {
-    const object = await bucket.get(key);
-    return object && matchesObject(object)
-      ? serveR2Object(object, customFileName, contentType, isImmutable)
-      : null;
-  }
+  if (!parsed) return serveFullObject();
   if ("unsatisfiable" in parsed) {
     return new Response("Range Not Satisfiable", {
       status: 416,
@@ -244,7 +244,7 @@ export async function serveR2BucketObject(
   }
   const end = parsed.offset + parsed.length - 1;
   const headers = new Headers();
-  ranged.writeHttpMetadata(headers);
+  if (forwardHttpMetadata) ranged.writeHttpMetadata(headers);
   applyR2ResponseHeaders(headers, head.httpEtag, contentType, isImmutable);
   headers.set("Content-Range", `bytes ${parsed.offset}-${end}/${head.size}`);
   headers.set("Content-Length", String(parsed.length));

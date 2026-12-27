@@ -46,6 +46,13 @@ export interface UpsertDraftResult {
   created: boolean;
 }
 
+type BaselineAsset = CreateReleaseAssetInput & { sha256: string };
+export type DesktopBaselineInput = Omit<UpsertDraftInput, "assets"> &
+  (
+    | { mode: "copy"; assets: BaselineAsset[] }
+    | { mode: "reuse"; assets: (BaselineAsset & { sizeBytes: number; objectVersion: string })[] }
+  );
+
 interface GenerationRow extends ReleaseRow {
   public_id: string | null;
   draft_fingerprint: string | null;
@@ -59,6 +66,8 @@ interface StoredAsset extends AssetRow {
 
 type JoinedRelease = GenerationRow & Omit<StoredAsset, "created_at"> & { asset_created_at: string };
 type ReleaseWithAssets = { row: GenerationRow; assets: StoredAsset[] };
+type VerifiedArtifact = { key: string; size: number; sha256: string; objectVersion: string };
+type VerifiedAsset = StoredAsset & { object_version: string };
 type WorkerDigestStream = typeof DigestStream;
 
 const RELEASE_WITH_ASSETS = `
@@ -286,12 +295,45 @@ function incomplete(message: string): RecordError {
   return new RecordError(message, { status: 400, code: "upload_incomplete" });
 }
 
-async function copyVerifiedArtifact(
+function matchesStoredSha256(object: R2Object, sha256: string): boolean {
+  const stored = object.checksums?.sha256;
+  return !stored || hex(stored) === sha256;
+}
+
+async function copyWithR2Checksum(
+  bucket: R2Bucket,
+  source: R2ObjectBody,
+  key: string,
+  asset: StoredAsset,
+  sha256: string,
+): Promise<VerifiedArtifact> {
+  const failure = () => incomplete("upload verification failed for " + asset.file_name);
+  if (!matchesStoredSha256(source, sha256)) {
+    await source.body.cancel().catch(() => undefined);
+    throw failure();
+  }
+  let copied: R2Object;
+  try {
+    copied = await bucket.put(key, source.body, {
+      httpMetadata: { contentType: asset.content_type },
+      sha256,
+    });
+  } catch (error) {
+    // R2 BadDigest. Other storage errors also fail the attempt and leave the draft retryable.
+    if (error instanceof Error && error.message.endsWith("(10037)")) throw failure();
+    throw error;
+  }
+  if (!copied || copied.size !== source.size || !matchesStoredSha256(copied, sha256))
+    throw failure();
+  return { key, size: copied.size, sha256, objectVersion: copied.version };
+}
+
+async function copyWithWorkerDigest(
   bucket: R2Bucket,
   asset: { file_name: string; content_type: string; expected_sha256: string | null },
   source: R2ObjectBody,
   key: string,
-): Promise<{ key: string; size: number; sha256: string; objectVersion: string }> {
+): Promise<VerifiedArtifact> {
   // Both destinations consume each chunk before the next read, keeping memory bounded even if R2 is slow.
   const transfer = new FixedLengthStream(source.size);
   const output = transfer.writable.getWriter();
@@ -336,7 +378,7 @@ async function copyVerifiedArtifact(
   const sha256 = hex(actual);
   if (
     copied.size !== source.size ||
-    (source.checksums?.sha256 && hex(source.checksums.sha256) !== sha256) ||
+    !matchesStoredSha256(source, sha256) ||
     (asset.expected_sha256 && asset.expected_sha256 !== sha256)
   ) {
     throw incomplete("upload verification failed for " + asset.file_name);
@@ -381,30 +423,27 @@ export async function completeRelease(
   const attempt = newId("copy");
   const keys = assets.map((asset) => immutableKey(row, attempt, asset.file_name));
   const updates: D1PreparedStatement[] = [];
-  const copiedAssets: StoredAsset[] = [];
+  const copiedAssets: VerifiedAsset[] = [];
   const attemptedKeys: string[] = [];
   const cleanup = async () => {
     if (attemptedKeys.length > 0) await bucket.delete(attemptedKeys).catch(() => undefined);
   };
   try {
     await checkCoordinate?.(serialize(release));
-    const missing: string[] = [];
-    for (const asset of assets) {
-      if (!(await bucket.head(asset.object_key))) missing.push(asset.file_name);
-    }
-    if (missing.length > 0) throw incomplete("upload incomplete: missing " + missing.join(", "));
-
     for (const [index, asset] of assets.entries()) {
       const source = await bucket.get(asset.object_key);
       if (!source) throw incomplete("upload incomplete: missing " + asset.file_name);
       const key = keys[index];
       attemptedKeys.push(key);
-      const copied = await copyVerifiedArtifact(bucket, asset, source, key);
+      const copied = asset.expected_sha256
+        ? await copyWithR2Checksum(bucket, source, key, asset, asset.expected_sha256)
+        : await copyWithWorkerDigest(bucket, asset, source, key);
       copiedAssets.push({
         ...asset,
         object_key: copied.key,
         size_bytes: copied.size,
         sha256: copied.sha256,
+        object_version: copied.objectVersion,
       });
       updates.push(
         db
@@ -420,6 +459,7 @@ export async function completeRelease(
       await verifyInkpointDesktop(
         bucket,
         serialize({ row: { ...row, status: "published" }, assets: copiedAssets }),
+        pinnedVersions(copiedAssets),
       );
     }
     await checkCoordinate?.(serialize(release));
@@ -450,12 +490,16 @@ export function legacyBaselineImportKey(version: string, fileName: string): stri
   return `release-baseline-imports/inkpoint/desktop/${version}/${fileName}`;
 }
 
+function pinnedVersions(assets: VerifiedAsset[]): ReadonlyMap<string, string> {
+  return new Map(assets.map((asset) => [asset.file_name, asset.object_version]));
+}
+
 export async function approveDesktopBaseline(
   db: D1Database,
   bucket: R2Bucket,
-  input: UpsertDraftInput,
+  input: DesktopBaselineInput,
 ): Promise<ReleaseRecord> {
-  const { app, version, category, assets } = input;
+  const { app, version, category } = input;
   const matches = await queryReleases(
     db,
     "WHERE r.app_id = ? AND r.category = ? AND r.version = ?",
@@ -487,43 +531,74 @@ export async function approveDesktopBaseline(
   };
   const attempt = newId("copy");
   const attemptedKeys: string[] = [];
-  const copiedAssets: StoredAsset[] = [];
+  const verifiedAssets: VerifiedAsset[] = [];
+  const recordAsset = (asset: BaselineAsset, verified: VerifiedArtifact): VerifiedAsset => ({
+    release_id: id,
+    file_name: asset.fileName,
+    object_key: verified.key,
+    platform: asset.platform,
+    arch: asset.arch,
+    content_type: asset.contentType,
+    size_bytes: verified.size,
+    sha256: verified.sha256,
+    expected_sha256: asset.sha256,
+    object_version: verified.objectVersion,
+    is_primary: asset.isPrimary ? 1 : 0,
+    created_at: now,
+  });
   const cleanup = async () => {
     if (attemptedKeys.length > 0) await bucket.delete(attemptedKeys).catch(() => undefined);
   };
   try {
-    for (const asset of assets.toSorted((a, b) => a.fileName.localeCompare(b.fileName, "en"))) {
-      const source = await bucket.get(legacyBaselineImportKey(version, asset.fileName));
-      if (!source || !asset.sha256)
-        throw incomplete(`missing baseline file or digest for ${asset.fileName}`);
-      const key = immutableKey(row, attempt, asset.fileName);
-      attemptedKeys.push(key);
-      const copied = await copyVerifiedArtifact(
-        bucket,
-        {
-          file_name: asset.fileName,
-          content_type: asset.contentType,
-          expected_sha256: asset.sha256,
-        },
-        source,
-        key,
-      );
-      copiedAssets.push({
-        release_id: id,
-        file_name: asset.fileName,
-        object_key: key,
-        platform: asset.platform,
-        arch: asset.arch,
-        content_type: asset.contentType,
-        size_bytes: copied.size,
-        sha256: copied.sha256,
-        expected_sha256: asset.sha256,
-        object_version: copied.objectVersion,
-        is_primary: asset.isPrimary ? 1 : 0,
-        created_at: now,
-      });
+    if (input.mode === "reuse") {
+      for (const asset of input.assets.toSorted((a, b) =>
+        a.fileName.localeCompare(b.fileName, "en"),
+      )) {
+        const key = legacyBaselineImportKey(version, asset.fileName);
+        const object = await bucket.head(key);
+        if (
+          !object ||
+          object.version !== asset.objectVersion ||
+          object.size !== asset.sizeBytes ||
+          !matchesStoredSha256(object, asset.sha256)
+        ) {
+          throw incomplete(`missing or changed baseline import ${asset.fileName}`);
+        }
+        verifiedAssets.push(
+          recordAsset(asset, {
+            key,
+            size: object.size,
+            sha256: asset.sha256,
+            objectVersion: object.version,
+          }),
+        );
+      }
+    } else {
+      for (const asset of input.assets.toSorted((a, b) =>
+        a.fileName.localeCompare(b.fileName, "en"),
+      )) {
+        const source = await bucket.get(legacyBaselineImportKey(version, asset.fileName));
+        if (!source) throw incomplete(`missing baseline file ${asset.fileName}`);
+        const key = immutableKey(row, attempt, asset.fileName);
+        attemptedKeys.push(key);
+        const copied = await copyWithWorkerDigest(
+          bucket,
+          {
+            file_name: asset.fileName,
+            content_type: asset.contentType,
+            expected_sha256: asset.sha256,
+          },
+          source,
+          key,
+        );
+        verifiedAssets.push(recordAsset(asset, copied));
+      }
     }
-    await verifyInkpointDesktop(bucket, serialize({ row, assets: copiedAssets }));
+    await verifyInkpointDesktop(
+      bucket,
+      serialize({ row, assets: verifiedAssets }),
+      pinnedVersions(verifiedAssets),
+    );
   } catch (error) {
     await cleanup();
     throw error;
@@ -588,7 +663,7 @@ export async function approveDesktopBaseline(
   const [result] = await db.batch([
     claim,
     removeDraftAssets,
-    ...copiedAssets.map((asset) =>
+    ...verifiedAssets.map((asset) =>
       addAsset.bind(
         id,
         asset.file_name,
@@ -611,7 +686,7 @@ export async function approveDesktopBaseline(
     await cleanup();
     throw conflict("baseline version changed during approval");
   }
-  return serialize({ row, assets: copiedAssets });
+  return serialize({ row, assets: verifiedAssets });
 }
 
 export async function listDesktopBaselines(db: D1Database, app: string): Promise<ReleaseRecord[]> {

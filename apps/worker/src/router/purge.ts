@@ -141,10 +141,6 @@ export async function purgeEdgeCache(cache: Cache | null, urls: string[]): Promi
   return results.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
 }
 
-export async function purgeAppCaches(request: Request, env: Env, app: string): Promise<void> {
-  await purgeAppCacheUrls(request, env, app);
-}
-
 export async function purgeAppCacheUrls(
   request: Request,
   env: Env,

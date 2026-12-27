@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import {
   routes,
   type AppVersionManifest,
@@ -12,23 +11,27 @@ import { handleRequest } from "../src/router.ts";
 import type { Env } from "../src/types.ts";
 import { createTestD1, seedApp } from "./support/d1.ts";
 import { createPublicationR2 } from "./support/publication-r2.ts";
-
-const OLD = "https://download.jiaqi.im";
-const NEW = "https://downloads.jiaqi.im";
-const APP = "inkpoint";
-const ADMIN = "fixture-admin-secret";
-const RELEASES = routes.publishReleases(APP);
-const BASELINES = `/api/admin/apps/${APP}/desktop-baselines`;
-const LEGACY = "9.0.0";
-const CURRENT = "10.0.0";
-const DMG = "Inkpoint_aarch64.dmg";
-const MAC = "Inkpoint_aarch64.app.tar.gz";
-const HISTORICAL_MAC = "Inkpoint.app.tar.gz";
-const WINDOWS = "Inkpoint_x64-setup.exe";
-const APPIMAGE_X64 = "Inkpoint_amd64.AppImage";
-const APPIMAGE_ARM = "Inkpoint_aarch64.AppImage";
-const DEB_X64 = "Inkpoint_amd64.deb";
-const DEB_ARM = "Inkpoint_aarch64.deb";
+import { uploadToFakeR2 } from "./support/r2.ts";
+import {
+  OLD,
+  NEW,
+  APP,
+  ADMIN,
+  RELEASES,
+  BASELINES,
+  LEGACY,
+  CURRENT,
+  DMG,
+  MAC,
+  HISTORICAL_MAC,
+  APPIMAGE_X64,
+  APPIMAGE_ARM,
+  DEB_X64,
+  sha256,
+  assetUrl,
+  suite,
+  releaseBody,
+} from "./support/inkpoint-desktop.ts";
 
 function preflight(version: string, channel = "stable", app = APP) {
   return `/api/publish/${app}/preflight?category=desktop&version=${encodeURIComponent(version)}&channel=${channel}`;
@@ -66,71 +69,6 @@ function request(token: string, body?: unknown, method = "POST"): RequestInit {
     method,
     headers: { Authorization: `Bearer ${token}` },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  };
-}
-
-function sha256(value: string) {
-  return createHash("sha256").update(value).digest("hex");
-}
-
-function assetUrl(version: string, file: string, origin = OLD) {
-  return origin + routes.asset(APP, "desktop", version, file);
-}
-
-function suite(version = CURRENT, mac = MAC) {
-  const files = new Map<string, string>();
-  const platforms: Record<string, { url: string; signature: string }> = {};
-  for (const [file, keys] of [
-    [mac, ["darwin-aarch64", "darwin-aarch64-app"]],
-    [WINDOWS, ["windows-x86_64", "windows-x86_64-nsis"]],
-    [APPIMAGE_X64, ["linux-x86_64", "linux-x86_64-appimage"]],
-    [APPIMAGE_ARM, ["linux-aarch64", "linux-aarch64-appimage"]],
-    [DEB_X64, ["linux-x86_64-deb"]],
-    [DEB_ARM, ["linux-aarch64-deb"]],
-  ] as const) {
-    files.set(file, `${version}-${file}`);
-    const signature = `test-signature-${file}`;
-    files.set(`${file}.sig`, `${signature}\r\n`);
-    for (const key of keys) platforms[key] = { url: assetUrl(version, file), signature };
-  }
-  files.set(DMG, version);
-  files.set("updater.json", JSON.stringify({ version, platforms }));
-  files.set(
-    "install.sh",
-    [
-      "#!/bin/sh",
-      `VERSION='${version}'`,
-      ...[
-        ["DMG", DMG],
-        ["LINUX_X64", APPIMAGE_X64],
-        ["LINUX_ARM64", APPIMAGE_ARM],
-      ].flatMap(([name, file]) => [
-        `${name}_URL='${assetUrl(version, file)}'`,
-        `${name}_SHA256='${sha256(files.get(file)!)}'`,
-      ]),
-    ].join("\n"),
-  );
-  files.set(
-    "install.ps1",
-    [
-      `# Windows fixture`,
-      `$Version = '${version}'`,
-      `$WinX64Url = '${assetUrl(version, WINDOWS)}'`,
-      `$WinX64Sha256 = '${sha256(files.get(WINDOWS)!)}'`,
-      `$WinArm64Url = ''`,
-      `$WinArm64Sha256 = ''`,
-    ].join("\r\n"),
-  );
-  return files;
-}
-
-function releaseBody(version: string, files: Map<string, string>, hashes = false) {
-  return {
-    version,
-    assets: [...files].map(([fileName, body]) => ({
-      fileName,
-      ...(hashes ? { sha256: sha256(body) } : {}),
-    })),
   };
 }
 
@@ -567,8 +505,8 @@ describe("Inkpoint desktop publication gate", () => {
       responses.map((response) => response.json<{ release: ReleaseRecord; purgedCount: number }>()),
     );
     expect(results[0].release).toEqual(results[1].release);
-    expect(results[0].purgedCount).toBeGreaterThan(0);
-    expect(del).toHaveBeenCalled();
+    expect(results.map(({ purgedCount }) => purgedCount)).toEqual([0, 0]);
+    expect(del).not.toHaveBeenCalled();
     expect(
       [...f.bucket.objects.keys()].filter((key) => key.startsWith("release-objects/")).length,
     ).toBe(suite().size);
@@ -595,10 +533,12 @@ describe("Inkpoint desktop publication gate", () => {
     const publisher = (await mintToken(f.db, APP)).token;
     const release = await register(f, publisher, suite());
     const r2: R2Bucket = f.bucket;
-    const head = r2.head.bind(r2);
-    vi.spyOn(r2, "head").mockImplementationOnce(async (key: string) => {
-      await f.bucket.put(`inkpoint/desktop/${CURRENT}/older.dmg`, "late legacy bytes");
-      return head(key);
+    const get = r2.get.bind(r2);
+    vi.spyOn(r2, "get").mockImplementation(async (key: string) => {
+      if (key === release.assets[0].objectKey) {
+        await f.bucket.put(`inkpoint/desktop/${CURRENT}/older.dmg`, "late legacy bytes");
+      }
+      return get(key);
     });
     expect((await f.call(routes.completeRelease(APP, release.id), request(publisher))).status).toBe(
       409,
@@ -614,13 +554,158 @@ describe("Inkpoint desktop publication gate", () => {
   });
 });
 
+async function seedReuse(f: ReturnType<typeof setup>) {
+  await seedLegacy(f);
+  const files = suite(LEGACY, HISTORICAL_MAC);
+  const assets = [];
+  for (const [fileName, content] of files) {
+    const key = legacyBaselineImportKey(LEGACY, fileName);
+    await f.bucket.put(key, content);
+    const { version, size } = (await f.bucket.head(key))!;
+    assets.push({ fileName, sha256: sha256(content), sizeBytes: size, objectVersion: version });
+  }
+  return { files, approval: { version: LEGACY, mode: "reuse", assets } };
+}
+
 describe("approved legacy rollback", () => {
+  it("only streams an import to admins and rejects caller-supplied keys", async () => {
+    const f = setup();
+    const { approval } = await seedReuse(f);
+    const publisher = (await mintToken(f.db, APP)).token;
+    const path = `${BASELINES}/imports/${LEGACY}/${DMG}`;
+    expect((await f.call(path)).status).toBe(401);
+    expect((await f.call(path, request(publisher, undefined, "GET"))).status).toBe(401);
+    expect((await f.call(path, request(ADMIN))).status).toBe(405);
+    const get = (entry: string) => f.call(entry, request(ADMIN, undefined, "GET"));
+    for (const invalidPath of [
+      `${BASELINES}/imports/${LEGACY}/%2Finkpoint%2Fversion.json`,
+      `${BASELINES}/imports/${LEGACY}/..%5Cversion.json`,
+      `${BASELINES}/imports/${LEGACY}/..${DMG}`,
+      `${BASELINES}/imports/${LEGACY}-beta/${DMG}`,
+    ]) {
+      expect((await get(invalidPath)).status).toBe(400);
+    }
+    expect((await get(path.replace("apps/inkpoint", "apps/sampleapp"))).status).toBe(404);
+    expect((await get(path.replace(DMG, "missing.dmg"))).status).toBe(404);
+    expect((await f.call(`/release-baseline-imports/${APP}/desktop/${LEGACY}/${DMG}`)).status).toBe(
+      404,
+    );
+    expect((await f.call(BASELINES, request(publisher, approval))).status).toBe(401);
+    for (const invalid of [
+      { ...approval, objectKey: "inkpoint/version.json" },
+      { ...approval, mode: "overwrite" },
+      { ...approval, assets: [{ ...approval.assets[0], sourceKey: "inkpoint/version.json" }] },
+      { ...approval, assets: [{ ...approval.assets[0], objectVersion: undefined }] },
+      { ...approval, assets: [{ ...approval.assets[0], sizeBytes: 0 }] },
+      { ...approval, assets: [{ ...approval.assets[0], sha256: undefined }] },
+    ]) {
+      expect((await f.call(BASELINES, request(ADMIN, invalid))).status).toBe(400);
+    }
+    const response = await get(path);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    expect(response.headers.get("Content-Length")).toBe(String(LEGACY.length));
+    expect(response.headers.get("X-R2-Object-Version")).toBe(
+      approval.assets.find((asset) => asset.fileName === DMG)?.objectVersion,
+    );
+    expect(await response.text()).toBe(LEGACY);
+  });
+
+  it("requires public historical evidence before approving reuse", async () => {
+    const f = setup();
+    const { approval } = await seedReuse(f);
+    await f.bucket.delete([
+      "inkpoint/releases.json",
+      "inkpoint/version.json",
+      "inkpoint/desktop/updater.json",
+    ]);
+    expect((await f.call(BASELINES, request(ADMIN, approval))).status).toBe(409);
+  });
+
+  it("checks version, size and stored SHA-256 and keeps failed approval retryable", async () => {
+    const f = setup();
+    const { approval } = await seedReuse(f);
+    const asset = approval.assets.find((entry) => entry.fileName === DMG)!;
+    const key = legacyBaselineImportKey(LEGACY, DMG);
+    await uploadToFakeR2(f.bucket, key, LEGACY, asset.sha256);
+    const approve = () => f.call(BASELINES, request(ADMIN, approval));
+    expect((await approve()).status).toBe(400);
+    asset.objectVersion = (await f.bucket.head(key))!.version;
+    asset.sizeBytes++;
+    expect((await approve()).status).toBe(400);
+    asset.sizeBytes--;
+    const digest = asset.sha256;
+    asset.sha256 = "00".repeat(32);
+    expect((await approve()).status).toBe(400);
+    asset.sha256 = digest;
+    const get = vi.spyOn(f.bucket, "get");
+    const put = vi.spyOn(f.bucket, "put");
+    const remove = vi.spyOn(f.bucket, "delete");
+    const attempts = await Promise.all([approve(), approve()]);
+    expect(attempts.map((response) => response.status).toSorted()).toEqual([201, 409]);
+    expect(get.mock.calls.some(([name]) => name === key)).toBe(false);
+    expect(put).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+    const after = await f.bucket.head(key);
+    expect(after?.version).toBe(asset.objectVersion);
+  });
+
+  it.each(["updater.json", "install.sh", "install.ps1", `${HISTORICAL_MAC}.sig`])(
+    "rejects a newer R2 version of %s read during otherwise valid approval",
+    async (fileName) => {
+      const f = setup();
+      const { files, approval } = await seedReuse(f);
+      const key = legacyBaselineImportKey(LEGACY, fileName);
+      const bucket: R2Bucket = f.bucket;
+      const get = bucket.get.bind(bucket);
+      vi.spyOn(bucket, "get").mockImplementation(async (name) => {
+        if (name === key) await f.bucket.put(key, files.get(fileName)!);
+        return get(name);
+      });
+      const response = await f.call(BASELINES, request(ADMIN, approval));
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({
+        error: `Inkpoint desktop stable: missing or changed ${fileName}`,
+      });
+      expect(await (await f.call(BASELINES, request(ADMIN, undefined, "GET"))).json()).toEqual({
+        releases: [],
+      });
+    },
+  );
+
+  it("blocks both domains if any approved import is replaced even with identical bytes", async () => {
+    const f = setup();
+    const { files, approval } = await seedReuse(f);
+    const key = legacyBaselineImportKey(LEGACY, DEB_X64);
+    expect((await f.call(BASELINES, request(ADMIN, approval))).status).toBe(201);
+    await checkHistoricalMac(f, LEGACY);
+    await f.bucket.put(key, files.get(DEB_X64)!);
+    for (const origin of [OLD, NEW]) {
+      for (const path of [
+        routes.asset(APP, "desktop", LEGACY, DMG),
+        `/${APP}/desktop/macos/latest`,
+        `/${APP}/desktop/install.ps1`,
+        `/${APP}/desktop/updater.json`,
+      ]) {
+        const response = await f.call(path, undefined, origin);
+        expect(response.status).toBe(404);
+        expect(response.headers.get("Cache-Control")).toBe("no-store");
+      }
+      const history = await (
+        await f.call(routes.releases(APP), undefined, origin)
+      ).json<ReleasesManifest>();
+      expect(history.releases.some((entry) => entry.version === LEGACY)).toBe(false);
+    }
+  });
+
   it("uses a digest-bound approved snapshot and never resurrects a withdrawal", async () => {
     const f = setup();
     await seedLegacy(f);
     const files = suite(LEGACY, HISTORICAL_MAC);
     const publisher = (await mintToken(f.db, APP)).token;
     const yanker = (await mintToken(f.db, APP, { scopes: "yank" })).token;
+    const deleteCache = vi.fn();
+    vi.stubGlobal("caches", { default: { delete: deleteCache } });
     const release = await register(f, publisher, suite());
     expect((await f.call(routes.completeRelease(APP, release.id), request(publisher))).status).toBe(
       200,
@@ -687,6 +772,7 @@ describe("approved legacy rollback", () => {
     ).toBe(200);
     expect((await f.call(BASELINES, request(ADMIN, approval))).status).toBe(409);
     expect((await f.call(`/${APP}/desktop/macos/latest`)).status).toBe(404);
+    expect(deleteCache).not.toHaveBeenCalled();
   });
 
   it("rejects an approved baseline whose macOS aliases refer to different ARM64 bundles", async () => {
