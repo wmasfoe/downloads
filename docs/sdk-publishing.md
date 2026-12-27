@@ -148,7 +148,7 @@ On the least-privilege Worker, app tokens grant the following operations explici
 
 | Scope     | Operation                                                 |
 | --------- | --------------------------------------------------------- |
-| `publish` | Register and complete releases for the app                |
+| `publish` | Preflight, register and complete releases for the app     |
 | `read`    | Inspect a release through the authenticated publish route |
 | `yank`    | Withdraw a release                                        |
 | `purge`   | Purge the app's edge cache                                |
@@ -158,3 +158,8 @@ workflows that perform those operations. Older Workers granted inspection, yank 
 tokens with `publish` as well. The permission check follows the Worker version, independently of
 which SDK or Action version sends the request. Public release history and version manifests use
 anonymous requests through the browser-compatible `@jiaqili/downloads/read` entry.
+
+A release workflow can call `GET /api/publish/:app/preflight` with its `publish` bearer before
+registering. Pass the category, unprefixed version and channel, then require a matching coordinate
+with state `available` or `draft`. The Worker checks the coordinate again on registration. SDK and
+Action dry runs remain local. [Worker permissions and preflight contract](worker-publish-permissions.md)
