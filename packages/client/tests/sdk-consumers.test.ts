@@ -67,6 +67,8 @@ let nodeApp: string;
 let siteApp: string;
 let actionPath: string;
 let actionShell: string;
+let actionMetadata: string;
+let outputVersion: string | undefined;
 let env: NodeJS.ProcessEnv;
 
 beforeAll(async () => {
@@ -109,9 +111,8 @@ beforeAll(async () => {
   }
   await mkdir(join(actionPath, "action"), { recursive: true });
   await copyFile(join(repo, "action/publish.mjs"), join(actionPath, "action/publish.mjs"));
-  actionShell = (await readFile(join(repo, "action.yml"), "utf8"))
-    .split("      run: |\n")[1]
-    .replace(/^ {8}/gm, "");
+  actionMetadata = await readFile(join(repo, "action.yml"), "utf8");
+  actionShell = actionMetadata.split("      run: |\n")[1].replace(/^ {8}/gm, "");
 
   storage = await listen(uploads, (_request, response) => {
     const status = uploadStatus.shift() ?? 200;
@@ -165,19 +166,29 @@ beforeAll(async () => {
       const status = completeStatus.shift() ?? 200;
       if (status !== 200) return json(response, { error: "temporary complete failure" }, status);
       const draft = drafts.get(second);
-      return json(response, { release: { id, app: second, status: "published", ...draft } });
+      return json(response, {
+        release: {
+          id,
+          app: second,
+          status: "published",
+          ...draft,
+          ...(outputVersion === undefined ? {} : { version: outputVersion }),
+        },
+      });
     }
     json(response, { error: "unexpected mock request" }, 404);
   });
 }, 30_000);
 
-beforeEach(() => {
+beforeEach(async () => {
   apiRequests.length = 0;
   uploads.length = 0;
   registrationStatus = [];
   uploadStatus = [];
   completeStatus = [];
   drafts = new Map();
+  outputVersion = undefined;
+  await rm(join(siteApp, "downloads.config.ts"), { force: true });
 });
 
 afterAll(async () => {
@@ -185,16 +196,26 @@ afterAll(async () => {
   if (temp) await rm(temp, { recursive: true, force: true });
 });
 
-function cli(args: string[], publishToken?: string) {
-  return run(join(siteApp, "node_modules/.bin/downloads-publish"), [...cliArgs, ...args], {
+function installedCli(args: string[], publishToken?: string) {
+  return run(join(siteApp, "node_modules/.bin/downloads-publish"), args, {
     cwd: siteApp,
     env: { ...env, DOWNLOAD_CENTER_URL: api.origin, DOWNLOAD_CENTER_TOKEN: publishToken },
   });
 }
 
-function action(files: string, output: string, category = "") {
+function cli(args: string[], publishToken?: string) {
+  return installedCli([...cliArgs, ...args], publishToken);
+}
+
+function action(
+  files: string,
+  output: string,
+  category = "",
+  overrides: NodeJS.ProcessEnv = {},
+  cwd = siteApp,
+) {
   return run("bash", ["-c", actionShell], {
-    cwd: siteApp,
+    cwd,
     env: {
       ...env,
       GITHUB_ACTION_PATH: actionPath,
@@ -211,6 +232,7 @@ function action(files: string, output: string, category = "") {
       INPUT_RELEASE_NOTES_URL: "https://example.test/releases/1.2.3",
       INPUT_TAG: "v1.2.3",
       INPUT_CONCURRENCY: "2",
+      ...overrides,
     },
   });
 }
@@ -251,6 +273,7 @@ it("runs the packed Node client against v1 endpoints and retries registration, P
     join(nodeApp, "publish.mjs"),
     `import assert from "node:assert/strict";
 import { createDownloadCenter, sha256File } from "@jiaqili/downloads";
+import { createTauriManifest } from "@jiaqili/downloads/tauri";
 const baseUrl = process.argv[2];
 const center = createDownloadCenter({ baseUrl: baseUrl + "/", token: process.env.DOWNLOAD_CENTER_TOKEN, retryDelayMs: () => 0 });
 const app = "studio";
@@ -264,7 +287,11 @@ assert.equal((await center.yankRelease(app, result.release.id)).status, "yanked"
 assert.deepEqual(await center.purge(app), { purged: [] });
 const raw = await center.createRelease(app, { version: "1.2.4", assets: [{ fileName: "opaque.bin" }] });
 assert.equal(raw.release.id, "rel-studio");
-assert.equal((await center.completeRelease(app, raw.release.id)).release.version, "1.2.4");`,
+assert.equal((await center.completeRelease(app, raw.release.id)).release.version, "1.2.4");
+const updater = createTauriManifest({ app, baseUrl, version: "1.2.4", artifacts: [
+  { fileName: "App Setup.exe", signature: "synthetic", platforms: ["windows-x86_64"] },
+] });
+assert.equal(updater.platforms["windows-x86_64"].url, baseUrl + "/studio/desktop/1.2.4/App%20Setup.exe");`,
   );
   const result = await run(process.execPath, ["publish.mjs", api.origin], {
     cwd: nodeApp,
@@ -315,7 +342,8 @@ it("compiles packed declarations and builds and executes the public example with
     join(siteApp, "types.ts"),
     `
 import { createDownloadCenterReader, type AppVersionManifest } from "@jiaqili/downloads/read";
-import { createDownloadCenter, type PublishOptions } from "@jiaqili/downloads";
+import { createDownloadCenter, defineConfig, type PublishOptions } from "@jiaqili/downloads";
+import { createTauriManifest, type TauriManifest } from "@jiaqili/downloads/tauri";
 import { routes, type ReleasesManifest } from "@jiaqili/downloads-contract";
 const baseUrl = "https://example.test";
 const reader = createDownloadCenterReader({ baseUrl });
@@ -323,7 +351,11 @@ const version: Promise<AppVersionManifest> = reader.getVersionManifest("fieldnot
 const releases: Promise<ReleasesManifest> = reader.listReleases("fieldnotes");
 const options: PublishOptions = { app: "fieldnotes", version: "1.2.3", files: [{ path: "test.apk" }] };
 const publisher = createDownloadCenter({ baseUrl });
-void [version, releases, routes, publisher.publish(options)];
+const config = defineConfig({ app: "fieldnotes", desktop: { files: [] } });
+const updater: TauriManifest = createTauriManifest({ app: config.app, baseUrl, version: "1.2.3", artifacts: [] });
+void [version, releases, routes, publisher.publish(options), updater];
+// @ts-expect-error No token option in config.
+defineConfig({ app: "fieldnotes", token: "fixture" });
 // @ts-expect-error No token option in the read entry.
 createDownloadCenterReader({ baseUrl, token: "fixture" });
 // @ts-expect-error The reader exposes public GETs only.
@@ -412,6 +444,93 @@ it("uses the npm-installed executable and passes a shell-expanded batch with spa
   });
 });
 
+it("selects one config category using only version and category in the installed CLI", async () => {
+  await writeFile(
+    join(siteApp, "downloads.config.ts"),
+    `import { defineConfig } from "@jiaqili/downloads";
+export default defineConfig({
+  app: "configapp",
+  desktop: { files: ["release artifacts/does not exist/*.dmg"] },
+  android: { files: ["release artifacts/**/*.apk"] },
+  ios: { files: [] },
+});`,
+  );
+  const runtime = ["--version", "1.2.3", "--category", "android"];
+  const preview = await installedCli([...runtime, "--dry-run"]);
+  expect(preview.stdout).toContain("/configapp/android/1.2.3/Shared%20ARM64.apk");
+  expect(preview.stdout).toContain("/configapp/android/1.2.3/Second%20x64.apk");
+  expect(apiRequests).toHaveLength(0);
+  await installedCli(runtime, token);
+  expect(drafts.get("configapp")).toMatchObject({
+    category: "android",
+    assets: [{ fileName: "Second x64.apk" }, { fileName: "Shared ARM64.apk" }],
+  });
+});
+
+it("resolves an explicit config relative to cwd and its patterns relative to that config", async () => {
+  const configPath = "publish settings/download center.ts";
+  const literal = "apk files/Shared [ARM64].apk";
+  await mkdir(join(siteApp, "publish settings/apk files"), { recursive: true });
+  await writeFile(join(siteApp, "publish settings", literal), fixtureBytes);
+  await writeFile(
+    join(siteApp, configPath),
+    `export default { app: "configapp", android: { files: [${JSON.stringify(literal)}] } };`,
+  );
+  await writeFile(join(siteApp, "downloads.config.ts"), "throw new Error('wrong config');");
+  const options = ["--config", configPath, "--version", "1.2.3"];
+  await installedCli([...options, "--category", "android"], token);
+  expect(uploads[0]?.path).toContain("/configapp/android/1.2.3/Shared%20%5BARM64%5D.apk");
+
+  await installedCli(
+    [...options, "--app", "override", "--file", "release artifacts/Desktop.dmg"],
+    token,
+  );
+  expect(drafts.get("override")).toMatchObject({
+    category: "desktop",
+    assets: [{ fileName: "Desktop.dmg" }],
+  });
+  await cli(["--file", artifact], token);
+  expect(drafts.get("fieldnotes")?.category).toBe("android");
+});
+
+it.each([
+  { args: [], error: "--category is required" },
+  { args: ["--category", "ios"], error: "downloads config has no files for ios" },
+  { args: ["--category", "android"], error: "no files matched" },
+  { args: ["--category", "desktop"], error: "conflicts with android" },
+  {
+    args: ["--config", "missing.ts", "--app", "override", "--file", artifact],
+    error: "downloads config not found",
+  },
+])("fails before publishing invalid config selections ($error)", async ({ args, error }) => {
+  await writeFile(
+    join(siteApp, "downloads.config.ts"),
+    `export default { app: "configapp", desktop: { files: [${JSON.stringify(artifact)}] },
+      android: { files: ["release artifacts/no matches *.apk"] }, ios: { files: [] } };`,
+  );
+  await expect(installedCli(["--version", "1.2.3", ...args], token)).rejects.toMatchObject({
+    stderr: expect.stringContaining(error),
+  });
+  expect(apiRequests).toHaveLength(0);
+});
+
+it("rejects invalid explicit config even with overrides and omits config execution errors from logs", async () => {
+  const config = join(siteApp, "downloads.config.ts");
+  const args = ["--config", "downloads.config.ts", "--file", artifact];
+  await writeFile(
+    config,
+    'export default { app: "configapp", token: process.env.DOWNLOAD_CENTER_TOKEN };',
+  );
+  await expect(cli(args, token)).rejects.toMatchObject({
+    stderr: expect.stringContaining("downloads config only supports app, desktop, android and ios"),
+  });
+  await writeFile(config, "throw new Error(process.env.DOWNLOAD_CENTER_TOKEN);");
+  const stderr = await cli(args, token).catch((error: { stderr: string }) => error.stderr);
+  expect(stderr).toContain("could not load downloads config");
+  expect(stderr).not.toContain(token);
+  expect(apiRequests).toHaveLength(0);
+});
+
 it.each([
   {
     args: ["--file", artifact, "release artifacts/Desktop.dmg"],
@@ -440,6 +559,7 @@ it("keeps explicit categories for generic files", async () => {
 });
 
 it("executes the real Action shell, handles CRLF and globs, and writes the v1 outputs", async () => {
+  expect(actionMetadata).toContain("INPUT_FILES: ${{ inputs.files }}");
   const output = join(siteApp, "github-output");
   const result = await action(
     "release artifacts/*.apk\r\nrelease artifacts/Build notes.txt\r\n",
@@ -466,10 +586,55 @@ it("executes the real Action shell, handles CRLF and globs, and writes the v1 ou
   expect(uploads.every(({ authorization }) => authorization === undefined)).toBe(true);
 });
 
+it("runs the bundled Action with a config from a separate checkout without SDK dependencies", async () => {
+  const cwd = join(temp, "action consumer");
+  const configDir = join(cwd, "config folder");
+  await mkdir(join(configDir, "apk files"), { recursive: true });
+  await writeFile(join(configDir, "apk files", "My App.apk"), fixtureBytes);
+  await writeFile(
+    join(configDir, "publish.ts"),
+    'export default { app: "standalone", android: { files: ["apk files/*.apk"] } };',
+  );
+  const output = join(cwd, "output");
+  await action(
+    "",
+    output,
+    "android",
+    { INPUT_APP: "", INPUT_CONFIG: "config folder/publish.ts" },
+    cwd,
+  );
+  expect(await readFile(output, "utf8")).toBe("releaseId=rel-standalone\nversion=1.2.3\n");
+  expect(drafts.get("standalone")).toMatchObject({
+    category: "android",
+    assets: [{ fileName: "My App.apk" }],
+  });
+});
+
+it("passes Action filenames and notes as data and rejects injected GitHub output lines", async () => {
+  const marker = join(siteApp, "injected");
+  const file = "release artifacts/$(touch injected).apk";
+  const notes = "$(touch injected)\n::warning::literal notes";
+  const output = join(siteApp, "injection-output");
+  await writeFile(join(siteApp, file), fixtureBytes);
+  outputVersion = "1.2.3\nspoofed=yes\n::warning::injection";
+  const result = await action(file, output, "android", { INPUT_NOTES: notes }).catch(
+    (error: { stdout: string; stderr: string }) => error,
+  );
+  expect(result.stderr).toContain("invalid GitHub output value for version");
+  expect(result.stdout).not.toMatch(/^::/m);
+  expect(drafts.get("fieldnotes")).toMatchObject({
+    notes,
+    assets: [{ fileName: "$(touch injected).apk" }],
+  });
+  await expect(readFile(output)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(readFile(marker)).rejects.toMatchObject({ code: "ENOENT" });
+  await rm(join(siteApp, file));
+});
+
 it("rejects unmatched Action globs and mixed categories before network access", async () => {
   const output = join(siteApp, "negative-github-output");
   await expect(action("release artifacts/*.missing", output)).rejects.toMatchObject({
-    stdout: expect.stringContaining("no files matched"),
+    stderr: expect.stringContaining("no files matched"),
   });
   await expect(action(`${artifact}\nrelease artifacts/*.dmg`, output)).rejects.toMatchObject({
     stderr: expect.stringContaining("mixed release categories"),
