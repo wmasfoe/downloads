@@ -2,8 +2,8 @@
 
 ## 部署接管
 
-1. 生产交接前核对 Cloudflare 账户、`inkpoint-distribution` 正在服务的 Worker 版本、域名绑定、`inkpoint-releases` 桶和 `inkpoint-download-analytics` 库。保留当前 Worker 版本标识和可恢复的 D1、R2 快照。核查报告以 downloads `499bf353` 和 md-editor `28136e3` 为基线。历史 Actions 存在凭证缺失时跳过部署的成功运行，生产部署版本须由运维在 Cloudflare 核实。[历史部署运行](https://github.com/wmasfoe/downloads/actions/runs/46607282966)
-2. 交接时暂停发版，停止 md-editor 的 Worker 部署入口和手工交叉部署。确认 `downloads` 仓库 `main` 的 `Deploy worker` 工作流是唯一的生产部署来源。该工作流要求生产环境具有 `CLOUDFLARE_API_TOKEN` 和 `CLOUDFLARE_ACCOUNT_ID`，校验通过后先应用增量 D1 迁移，再部署 Worker。确认同名 Worker 和绑定指向步骤 1 核对的资源。
+1. 生产交接前核对 Cloudflare 账户、`inkpoint-distribution` 正在服务的 Worker 版本、域名绑定、`inkpoint-releases` 桶和 `inkpoint-download-analytics` 库。记录可回滚的 Worker 版本，确认 D1、R2 快照可恢复，并约定切换和回滚窗口。核查报告以 downloads `499bf353` 和 md-editor `28136e3` 为基线。历史 Actions 存在凭证缺失时跳过部署的成功运行，生产部署版本须由运维在 Cloudflare 核实。[历史部署运行](https://github.com/wmasfoe/downloads/actions/runs/46607282966)
+2. 交接时暂停发版，停止 md-editor 的 Worker 部署入口和手工交叉部署。合并到 `main` 只运行 CI。完成资源和备份核对后，在约定窗口从 `downloads` 仓库的 `main` 手动运行 `Deploy worker`，将该工作流作为唯一的生产部署来源。确认同名 Worker 和绑定指向步骤 1 核对的资源。工作流要求 `production` 环境具有 `CLOUDFLARE_API_TOKEN` 和 `CLOUDFLARE_ACCOUNT_ID`，通过校验后先应用增量 D1 迁移，再部署 Worker。
 3. 先沿用 `download.jiaqi.im` 直服和现有生产默认域。以后如需接入 `downloads.jiaqi.im`，先由运维验证新域的 TLS、路由和相同后端，保留旧域直接响应。SDK 发布使用明确的目标 URL，避免跨域跳转影响 POST 和授权头。
 
 ## 历史核对与首发门槛
@@ -38,4 +38,4 @@
 
 ## 验证范围
 
-本分支提供运行时路由及部署检查。CI 可从 PR 本地打包 Worker，生产部署工作流限 `main` 推送或在 `main` 手动触发。缺任一部署凭证会在迁移前失败。此分支未执行生产部署、域名切换、历史数据回填、双域生产缓存失效或新域签名产物发布。Cloudflare 实际版本、生产 D1／R2 内容、真实发行包验签和地区网络表现属于切换验收。
+CI 可从 PR 本地打包 Worker。生产部署工作流仅接受 `main` 上的手动运行，缺任一部署凭证会在迁移前失败。Cloudflare 实际版本、生产 D1／R2 内容、真实发行包验签和地区网络表现属于切换验收。

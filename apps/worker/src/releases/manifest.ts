@@ -9,7 +9,7 @@ import {
   type ReleaseInfo,
   type ReleaseRecord,
   type ReleasesManifest,
-} from "@inkpoint/downloads-contract";
+} from "@jiaqili/downloads-contract";
 import { fetchAllGitHubReleases } from "../distribution/github-releases.ts";
 import { getDb, LEGACY_APP_ID } from "../records/apps.ts";
 import {

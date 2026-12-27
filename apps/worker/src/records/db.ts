@@ -13,7 +13,7 @@ import type {
   ReleaseChannel,
   ReleasePlatform,
   ReleaseRecord,
-} from "@inkpoint/downloads-contract";
+} from "@jiaqili/downloads-contract";
 
 export interface AppRow {
   id: string;

@@ -7,7 +7,7 @@ import {
   type PublishAssetRequest,
   type ReleaseCategory,
   type ReleasePlatform,
-} from "@inkpoint/downloads-contract";
+} from "@jiaqili/downloads-contract";
 import { DownloadCenterError } from "./http.ts";
 import type { PublishOptions } from "./index.ts";
 

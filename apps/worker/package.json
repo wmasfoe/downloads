@@ -15,7 +15,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@inkpoint/downloads-contract": "workspace:*",
+    "@jiaqili/downloads-contract": "workspace:*",
     "aws4fetch": "catalog:"
   },
   "devDependencies": {

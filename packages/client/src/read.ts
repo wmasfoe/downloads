@@ -2,11 +2,11 @@ import {
   routes,
   type AppVersionManifest,
   type ReleasesManifest,
-} from "@inkpoint/downloads-contract";
+} from "@jiaqili/downloads-contract";
 import { defaultRetryDelay, requestJson } from "./http.ts";
 
 export { DownloadCenterError } from "./http.ts";
-export type { AppVersionManifest, ReleasesManifest } from "@inkpoint/downloads-contract";
+export type { AppVersionManifest, ReleasesManifest } from "@jiaqili/downloads-contract";
 
 export interface DownloadCenterReaderOptions {
   /** 下载中心地址，例如 `https://download.jiaqi.im`。 */

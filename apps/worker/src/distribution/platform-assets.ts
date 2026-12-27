@@ -3,12 +3,12 @@
  * @description 从 GitHub Release 资产列表里按平台挑包的匹配逻辑。
  *
  * 平台/架构/MIME 的归一化规则不在这里：它们属于对外契约，住在
- * `@inkpoint/downloads-contract`（上传侧与展示侧必须得出同一结论）。
+ * `@jiaqili/downloads-contract`（上传侧与展示侧必须得出同一结论）。
  * 本文件只是「旧版 GitHub 回源」这条历史链路的匹配器。
  */
 
-import type { AppVersionManifest, PlatformAssetInfo } from "@inkpoint/downloads-contract";
-import { isArm64AssetName, isX64AssetName } from "@inkpoint/downloads-contract";
+import type { AppVersionManifest, PlatformAssetInfo } from "@jiaqili/downloads-contract";
+import { isArm64AssetName, isX64AssetName } from "@jiaqili/downloads-contract";
 
 /**
  * 辅助函数：根据平台关键词从 GitHub Release 资产列表中匹配对应的安装包 URL

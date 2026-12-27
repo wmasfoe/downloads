@@ -19,7 +19,7 @@ import {
   type ReleaseCategory,
   type ReleaseChannel,
   type ReleasePlatform,
-} from "@inkpoint/downloads-contract";
+} from "@jiaqili/downloads-contract";
 import type { RouterContext } from "../context.ts";
 import { RecordError } from "../../records/db.ts";
 import { getDb, getApp, listApps, registerApp } from "../../records/apps.ts";

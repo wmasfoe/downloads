@@ -10,7 +10,7 @@ import type {
   ReleaseChannel,
   ReleasePlatform,
   ReleaseRecord,
-} from "@inkpoint/downloads-contract";
+} from "@jiaqili/downloads-contract";
 import { compareStableChannelVersions } from "../releases/semver.ts";
 import type { AssetRow, ReleaseRow } from "./db.ts";
 import { RecordError, newId, toReleaseRecord } from "./db.ts";

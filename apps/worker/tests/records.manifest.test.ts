@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ReleaseAssetRecord, ReleaseRecord } from "@inkpoint/downloads-contract";
+import type { ReleaseAssetRecord, ReleaseRecord } from "@jiaqili/downloads-contract";
 import { completeRelease, listPublishedReleases, upsertDraft } from "../src/records/releases.ts";
 import {
   buildManifestFromRecords,

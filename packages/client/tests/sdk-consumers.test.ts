@@ -84,10 +84,8 @@ beforeAll(async () => {
     npm_config_globalconfig: join(temp, "empty-global-npmrc"),
     npm_config_cache: join(temp, "npm cache"),
   };
-  await Promise.all([
-    run("pnpm", ["pack", "--out", contractTar], { cwd: join(repo, "packages/contract"), env }),
-    run("pnpm", ["pack", "--out", clientTar], { cwd: clientDir, env }),
-  ]);
+  await run("pnpm", ["pack", "--out", contractTar], { cwd: join(repo, "packages/contract"), env });
+  await run("pnpm", ["pack", "--out", clientTar], { cwd: clientDir, env });
   for (const app of [nodeApp, siteApp]) {
     await mkdir(join(app, "release artifacts"), { recursive: true });
     await writeFile(join(app, "package.json"), JSON.stringify({ private: true, type: "module" }));
@@ -217,6 +215,34 @@ function action(files: string, output: string, category = "") {
   });
 }
 
+it("installs both public npm packages with their release metadata and license", async () => {
+  for (const [name, directory, dependencies] of [
+    ["@jiaqili/downloads-contract", "contract", {}],
+    ["@jiaqili/downloads", "client", { "@jiaqili/downloads-contract": "0.1.0" }],
+  ] as const) {
+    const installed = join(nodeApp, "node_modules", name);
+    const manifest = await readFile(join(installed, "package.json"), "utf8");
+    expect(manifest).not.toMatch(/"(?:workspace|catalog|file|link):/);
+    const pkg = JSON.parse(manifest);
+    expect(pkg).toMatchObject({
+      name,
+      version: "0.1.0",
+      license: "GPL-3.0-or-later",
+      publishConfig: { access: "public" },
+      repository: {
+        type: "git",
+        url: "git+https://github.com/wmasfoe/downloads.git",
+        directory: `packages/${directory}`,
+      },
+    });
+    expect(pkg.private).not.toBe(true);
+    expect(pkg.dependencies ?? {}).toEqual(dependencies);
+    expect(await readFile(join(installed, "LICENSE"), "utf8")).toBe(
+      await readFile(join(repo, "LICENSE"), "utf8"),
+    );
+  }
+});
+
 it("runs the packed Node client against v1 endpoints and retries registration, PUT and complete", async () => {
   registrationStatus = [503];
   uploadStatus = [429];
@@ -224,7 +250,7 @@ it("runs the packed Node client against v1 endpoints and retries registration, P
   await writeFile(
     join(nodeApp, "publish.mjs"),
     `import assert from "node:assert/strict";
-import { createDownloadCenter, sha256File } from "@inkpoint/downloads-client";
+import { createDownloadCenter, sha256File } from "@jiaqili/downloads";
 const baseUrl = process.argv[2];
 const center = createDownloadCenter({ baseUrl: baseUrl + "/", token: process.env.DOWNLOAD_CENTER_TOKEN, retryDelayMs: () => 0 });
 const app = "studio";
@@ -288,9 +314,9 @@ it("compiles packed declarations and builds and executes the public example with
   await writeFile(
     join(siteApp, "types.ts"),
     `
-import { createDownloadCenterReader, type AppVersionManifest } from "@inkpoint/downloads-client/read";
-import { createDownloadCenter, type PublishOptions } from "@inkpoint/downloads-client";
-import { routes, type ReleasesManifest } from "@inkpoint/downloads-contract";
+import { createDownloadCenterReader, type AppVersionManifest } from "@jiaqili/downloads/read";
+import { createDownloadCenter, type PublishOptions } from "@jiaqili/downloads";
+import { routes, type ReleasesManifest } from "@jiaqili/downloads-contract";
 const baseUrl = "https://example.test";
 const reader = createDownloadCenterReader({ baseUrl });
 const version: Promise<AppVersionManifest> = reader.getVersionManifest("fieldnotes");
@@ -332,9 +358,11 @@ void reader.publish(options);
     write: false,
     metafile: true,
   });
-  expect(Object.keys(output.metafile.inputs)).not.toEqual(
+  const browserInputs = Object.keys(output.metafile.inputs);
+  expect(browserInputs).toContain("node_modules/@jiaqili/downloads/dist/read.js");
+  expect(browserInputs).not.toEqual(
     expect.arrayContaining([
-      expect.stringMatching(/node:|downloads-client\/dist\/(index|plan|upload)\.js/),
+      expect.stringMatching(/node:|@jiaqili\/downloads\/dist\/(cli|index|plan|upload)\.js/),
     ]),
   );
   const source = output.outputFiles[0].text;

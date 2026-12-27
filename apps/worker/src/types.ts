@@ -2,7 +2,7 @@
  * @file types.ts
  * @description Worker 运行环境的绑定与密钥。
  *
- * 对外 API 的响应形状不在这里：它们属于发布契约，住在 `@inkpoint/downloads-contract`，
+ * 对外 API 的响应形状不在这里：它们属于发布契约，住在 `@jiaqili/downloads-contract`，
  * 由 Worker 反向依赖，避免 SDK 与 Worker 各写一份类型后悄悄漂移。
  */
 

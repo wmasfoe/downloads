@@ -1,4 +1,4 @@
-import type { ReleaseInfo, ReleasesManifest } from "@inkpoint/downloads-contract";
+import type { ReleaseInfo, ReleasesManifest } from "@jiaqili/downloads-contract";
 
 function escapeHtml(value: string): string {
   return value

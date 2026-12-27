@@ -1,4 +1,4 @@
-import type { ReleaseCategory } from "@inkpoint/downloads-contract";
+import type { ReleaseCategory } from "@jiaqili/downloads-contract";
 import { proxyGitHubAsset } from "../../distribution/object-responses.ts";
 import { getDb, LEGACY_APP_ID } from "../../records/apps.ts";
 import { lookupStableAsset, lookupVersionAsset } from "../../records/releases.ts";

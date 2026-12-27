@@ -23,7 +23,8 @@ action.yml              The composite action itself
 ```
 
 `packages/contract` is the single source of truth for the HTTP contract. The Worker and the SDK both
-depend on it. Both packages live in this monorepo and are currently unpublished on npm.
+depend on it. `@jiaqili/downloads` and `@jiaqili/downloads-contract` both live in this monorepo and
+are currently unpublished on npm.
 
 ## Publishing a release
 
@@ -38,9 +39,9 @@ The flow is **register → upload directly to R2 → complete**:
 ### From GitHub Actions
 
 Use an explicit `url` when targeting the new domain and point it directly at the Worker serving the
-publish API. The Action default is still `https://download.jiaqi.im`. The sample uses `@v1` with
-explicit categories and literal paths. Pin a commit containing the updated Action to use the
-batch inference and glob handling described below.
+publish API. The Action default is still `https://download.jiaqi.im`. The sample uses the existing
+`@v1` tag with explicit categories and literal paths. For the updated batch inference and glob
+handling described below, pin a verified commit containing the updated Action.
 
 ```yaml
 - name: Publish to the download center
@@ -109,7 +110,7 @@ workflow. Keep the existing GitHub Release assets used by AppImage zsync.
 ### From Node
 
 ```ts
-import { createDownloadCenter } from "@inkpoint/downloads-client";
+import { createDownloadCenter } from "@jiaqili/downloads";
 
 const center = createDownloadCenter({
   baseUrl: "https://downloads.jiaqi.im",
@@ -151,12 +152,12 @@ Remove `--dry-run` to publish with the `DOWNLOAD_CENTER_TOKEN` environment varia
 
 ### From a website
 
-`@inkpoint/downloads-client/read` exposes the public version and history endpoints through Fetch.
+`@jiaqili/downloads/read` exposes the public version and history endpoints through Fetch.
 It has no Node runtime dependency and sends no credentials. The [read example](packages/client/examples/read-releases.mjs)
 loads both manifests using the same code as the Node client.
 
 ```js
-import { createDownloadCenterReader } from "@inkpoint/downloads-client/read";
+import { createDownloadCenterReader } from "@jiaqili/downloads/read";
 
 const reader = createDownloadCenterReader({ baseUrl: "https://downloads.jiaqi.im" });
 const [version, releases] = await Promise.all([
@@ -268,13 +269,18 @@ coordinate. New apps start with empty manifests and use their own D1 records for
 
 ## Deploying the Worker
 
-```bash
-pnpm install
-pnpm build                       # contract + client + the action bundle
-pnpm --filter @inkpoint/downloads-worker dev      # local Wrangler dev server
-pnpm db:migrate                  # apply D1 migrations to the remote database
-pnpm deploy:worker
-```
+Merging into `main` runs CI. Production deployment requires a separate manual run of
+**Deploy worker** on `main`. The job uses the `production` environment and requires its
+`CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. It serializes deployments, runs the build,
+type check and tests, applies D1 migrations, and then deploys the Worker.
+
+Before dispatching the workflow, verify the Cloudflare account, current Worker version, domain
+bindings, D1 database and R2 bucket. Record the rollback Worker version, confirm restorable D1 and
+R2 backups, and agree on the rollout and rollback window. See the
+[Inkpoint migration and rollback guide](docs/inkpoint-distribution-migration.md).
+
+For local development, run `pnpm --filter @inkpoint/downloads-worker dev` after `pnpm install`
+and `pnpm build`.
 
 Secrets (see `apps/worker/wrangler.toml` for the full list): `ADMIN_TOKEN`, `HMAC_SALT`,
 `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, optional `GITHUB_TOKEN`.
@@ -303,10 +309,9 @@ credentials before it can sign uploads.
    npx wrangler secret put R2_SECRET_ACCESS_KEY
    npx wrangler secret put HMAC_SALT          # if not set already
    ```
-3. **Deploy.** `pnpm db:migrate && pnpm deploy:worker` (or let the `Deploy worker` workflow do it
-   once `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` exist as repository secrets).
-   Until this happens the old Worker keeps serving reads and the publish API is simply absent —
-   nothing breaks, new releases just cannot be published.
+3. **Deploy.** Once the production prerequisites above are met, manually run **Deploy worker**
+   from `main` during the agreed rollout window. The existing Worker serves traffic until this
+   deployment.
 4. **Register the app and mint a token** (see _Onboarding a new app_ above).
 5. **Store the token as `DOWNLOAD_CENTER_TOKEN`** in the app repository's Actions secrets.
 6. **Publish one small release** against the intended R2 endpoint. Exercise the presigned `PUT`,
@@ -317,34 +322,46 @@ credentials before it can sign uploads.
 
 ## Releasing the action
 
-Consumers pin `uses: wmasfoe/downloads@v1`, which resolves a **moving major tag** — not `main`.
-That way a refactor of this repository never breaks somebody's release pipeline mid-run.
+`uses: wmasfoe/downloads@v1` continues to resolve to the existing tagged release after a merge.
+To use the updated Action before a separate tagged release, pin the full SHA of a verified commit
+that contains it. Before switching a production caller, verify the target Worker API and that its
+`DOWNLOAD_CENTER_TOKEN` can publish for the intended app.
 
-For a backwards-compatible change, move the tag after merging:
+## SDK npm release
 
-```bash
-git tag -fa v1 -m "v1: <what changed>"
-git push origin v1 --force
-```
-
-Breaking changes to the action inputs get a new major (`v2`); keep `v1` available so existing
-workflows keep working.
-
-## Installing local npm tarballs
-
-The Action executes the committed bundle directly. To try the unpublished SDK in another
-project, build and pack both packages from this checkout. `pnpm pack` resolves the client's
-workspace dependency to the contract package version for npm consumers.
+Both packages are prepared for public release at `0.1.0` and are currently unpublished. Build and
+pack with pnpm in this checkout so it resolves the SDK's workspace dependency to the contract
+version in the tarball.
 
 ```bash
+pnpm install --frozen-lockfile
 pnpm build:packages
 PACK_DIR="$(mktemp -d)"
-pnpm --filter @inkpoint/downloads-contract pack --out "$PACK_DIR/downloads-contract.tgz"
-pnpm --filter @inkpoint/downloads-client pack --out "$PACK_DIR/downloads-client.tgz"
+pnpm --filter @jiaqili/downloads-contract pack --out "$PACK_DIR/downloads-contract.tgz"
+pnpm --filter @jiaqili/downloads pack --out "$PACK_DIR/downloads.tgz"
 
-# Run in the consumer project, in the same shell.
-npm install "$PACK_DIR/downloads-contract.tgz" "$PACK_DIR/downloads-client.tgz"
+# Install in a fresh project outside the workspace.
+mkdir "$PACK_DIR/consumer"
+(
+  cd "$PACK_DIR/consumer" && npm init --yes &&
+    npm install --offline --ignore-scripts --no-audit --no-fund \
+      "$PACK_DIR/downloads-contract.tgz" "$PACK_DIR/downloads.tgz"
+)
+
+npm publish "$PACK_DIR/downloads-contract.tgz" --dry-run --offline --ignore-scripts
+npm publish "$PACK_DIR/downloads.tgz" --dry-run --offline --ignore-scripts
 ```
+
+For an approved public release, publish the same tarballs in order. Wait until `npm view` reports
+`0.1.0` before publishing the SDK.
+
+```bash
+npm publish "$PACK_DIR/downloads-contract.tgz" --registry https://registry.npmjs.org
+npm view @jiaqili/downloads-contract@0.1.0 version --registry https://registry.npmjs.org
+npm publish "$PACK_DIR/downloads.tgz" --registry https://registry.npmjs.org
+```
+
+Once both are public, consumers can install the SDK with `npm install @jiaqili/downloads`.
 
 ## License
 

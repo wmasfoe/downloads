@@ -21,7 +21,7 @@ await build({
   format: "esm",
   legalComments: "none",
   alias: {
-    "@inkpoint/downloads-contract": "./packages/contract/src/index.ts",
+    "@jiaqili/downloads-contract": "./packages/contract/src/index.ts",
   },
   banner: {
     js: "// 由 scripts/build-action.mjs 生成，请勿手改。改动后请运行 pnpm build:action。",
