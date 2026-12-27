@@ -22,9 +22,17 @@ import {
 } from "@jiaqili/downloads-contract";
 import type { RouterContext } from "../context.ts";
 import { RecordError } from "../../records/db.ts";
-import { getDb, getApp, listApps, registerApp } from "../../records/apps.ts";
+import { getDb, getApp, LEGACY_APP_ID, listApps, registerApp } from "../../records/apps.ts";
 import { isPresignConfigured, presignPut } from "../../records/presign.ts";
-import { completeRelease, getRelease, upsertDraft, yankRelease } from "../../records/releases.ts";
+import {
+  approveDesktopBaseline,
+  completeRelease,
+  draftCoordinateState,
+  getRelease,
+  listDesktopBaselines,
+  upsertDraft,
+  yankRelease,
+} from "../../records/releases.ts";
 import {
   authenticateAdmin,
   authenticatePublish,
@@ -32,6 +40,11 @@ import {
   mintToken,
   revokeToken,
 } from "../../records/tokens.ts";
+import {
+  assertFreeLegacyCoordinate,
+  isLegacyStableDesktop,
+} from "../../releases/legacy-evidence.ts";
+import { isStableVersion } from "../../releases/semver.ts";
 import { purgeAppCaches, purgeAppCacheUrls } from "../purge.ts";
 
 const CATEGORIES = new Set<ReleaseCategory>(["desktop", "android", "ios"]);
@@ -234,6 +247,46 @@ async function requireRegisteredApp(db: D1Database, app: string): Promise<void> 
   }
 }
 
+function legacySources({ env, githubRepo, url }: RouterContext) {
+  return { env, githubRepo, origin: url.origin };
+}
+
+async function handlePreflight(context: RouterContext, app: string): Promise<Response> {
+  const { request, url, env } = context;
+  if (request.method !== "GET")
+    return json({ error: "method not allowed", code: "invalid_request" }, 405);
+  const db = getDb(env);
+  if (!db) return json({ error: "preflight unavailable", code: "invalid_request" }, 503);
+  try {
+    const auth = await authenticatePublish(db, request, app, "publish");
+    if (!auth.ok)
+      return json(
+        { error: auth.status === 401 ? "unauthorized" : "forbidden", code: auth.code },
+        auth.status,
+      );
+    const values = ["category", "version", "channel"].map((key) => url.searchParams.getAll(key));
+    if (values.some((value) => value.length !== 1)) {
+      return json(
+        { error: "category, version and channel are required once each", code: "invalid_request" },
+        400,
+      );
+    }
+    const [[rawCategory], [rawVersion], [rawChannel]] = values;
+    const category = resolveCategory(rawCategory, "desktop");
+    const version = validateVersion(rawVersion);
+    const channel = resolveChannel(rawChannel);
+    await assertFreeLegacyCoordinate(legacySources(context), app, category, version);
+    const state = await draftCoordinateState(db, { app, category, version, channel });
+    return json({ app, category, version, channel, state });
+  } catch (error) {
+    if (error instanceof RecordError && error.status === 409) {
+      return json({ error: "release coordinate is unavailable", code: "conflict" }, 409);
+    }
+    if (error instanceof RecordError && error.status === 400) return errorResponse(error);
+    return json({ error: "preflight unavailable", code: "invalid_request" }, 503);
+  }
+}
+
 async function handleCreateRelease(context: RouterContext, app: string): Promise<Response> {
   const db = getDb(context.env);
   if (!db)
@@ -266,6 +319,7 @@ async function handleCreateRelease(context: RouterContext, app: string): Promise
   const category = resolveCategory(body.category, "desktop");
   const channel = resolveChannel(body.channel);
   const assets = normalizeAssets(body.assets);
+  await assertFreeLegacyCoordinate(legacySources(context), app, category, version);
 
   const draft = await upsertDraft(db, {
     app,
@@ -319,7 +373,9 @@ async function handleCompleteRelease(
   const auth = await authenticatePublish(db, context.request, app, "publish", context.ctx);
   if (!auth.ok) return json({ error: auth.message, code: auth.code }, auth.status);
 
-  const release = await completeRelease(db, bucket, app, releaseId);
+  const release = await completeRelease(db, bucket, app, releaseId, (draft) =>
+    assertFreeLegacyCoordinate(legacySources(context), app, draft.category, draft.version),
+  );
 
   // 提交后立刻清边缘缓存，新版本对第一个访问者就可见，不必等 TTL。
   const purged = await purgePublishedApp(context, app);
@@ -343,7 +399,7 @@ async function handleYankRelease(
       code: "invalid_request",
     });
 
-  const auth = await authenticatePublish(db, context.request, app, "publish", context.ctx);
+  const auth = await authenticatePublish(db, context.request, app, "yank", context.ctx);
   if (!auth.ok) return json({ error: auth.message, code: auth.code }, auth.status);
 
   const release = await yankRelease(db, app, releaseId);
@@ -353,6 +409,64 @@ async function handleYankRelease(
 
 async function purgePublishedApp(context: RouterContext, app: string): Promise<string[]> {
   return purgeAppCacheUrls(context.request, context.env, app);
+}
+
+async function handleDesktopBaselines(
+  context: RouterContext,
+  db: D1Database,
+  segments: string[],
+): Promise<Response> {
+  const { request, env } = context;
+  if (segments[3] !== LEGACY_APP_ID || segments.length > 6) {
+    return json({ error: "unknown admin route", code: "not_found" }, 404);
+  }
+  await requireRegisteredApp(db, LEGACY_APP_ID);
+  if (segments.length === 5 && request.method === "GET") {
+    return json({ releases: await listDesktopBaselines(db, LEGACY_APP_ID) });
+  }
+  if (segments.length === 6 && request.method === "DELETE") {
+    const release = await yankRelease(db, LEGACY_APP_ID, segments[5], true);
+    await purgePublishedApp(context, LEGACY_APP_ID);
+    return json({ release });
+  }
+  if (segments.length !== 5 || request.method !== "POST") {
+    return json({ error: "method not allowed", code: "invalid_request" }, 405);
+  }
+  if (!env.RELEASE_BUCKET)
+    throw new RecordError("R2 binding RELEASE_BUCKET is missing", {
+      status: 503,
+      code: "invalid_request",
+    });
+  const body =
+    await readJsonBody<
+      Pick<CreateReleaseRequest, "version" | "assets" | "notes" | "releaseNotesUrl" | "tagName">
+    >(request);
+  const version = validateVersion(body?.version);
+  const assets = normalizeAssets(body?.assets);
+  if (!isStableVersion(version) || assets.some((asset) => !asset.sha256)) {
+    throw new RecordError("baseline requires a final version and the SHA-256 of every file", {
+      status: 400,
+      code: "invalid_request",
+    });
+  }
+  if (!(await isLegacyStableDesktop(legacySources(context), version))) {
+    throw new RecordError("baseline version has no public Inkpoint desktop stable evidence", {
+      status: 409,
+      code: "conflict",
+    });
+  }
+  const release = await approveDesktopBaseline(db, env.RELEASE_BUCKET, {
+    app: LEGACY_APP_ID,
+    category: "desktop",
+    channel: "stable",
+    version,
+    assets,
+    notes: optionalText(body.notes, "notes"),
+    releaseNotesUrl: optionalText(body.releaseNotesUrl, "releaseNotesUrl"),
+    tagName: optionalText(body.tagName, "tagName"),
+  });
+  await purgePublishedApp(context, LEGACY_APP_ID);
+  return json({ release }, 201);
 }
 
 /** 管理端：注册应用 / 签发令牌 / 吊销令牌。 */
@@ -367,6 +481,10 @@ async function handleAdmin(context: RouterContext, segments: string[]): Promise<
       status: 503,
       code: "invalid_request",
     });
+
+  if (segments.length >= 5 && segments[2] === "apps" && segments[4] === "desktop-baselines") {
+    return handleDesktopBaselines(context, db, segments);
+  }
 
   // /api/admin/apps
   if (segments.length === 3) {
@@ -449,6 +567,8 @@ export async function handlePublishRoutes(context: RouterContext): Promise<Respo
   const parts = rest.split("/").filter(Boolean);
 
   try {
+    if (parts.length === 1 && parts[0] === "preflight") return await handlePreflight(context, app);
+
     // POST /api/publish/:app/releases
     if (parts.length === 1 && parts[0] === "releases") {
       if (request.method !== "POST") {

@@ -2,6 +2,7 @@ import type { ReleaseCategory } from "@jiaqili/downloads-contract";
 import { proxyGitHubAsset } from "../../distribution/object-responses.ts";
 import { getDb, LEGACY_APP_ID } from "../../records/apps.ts";
 import { lookupStableAsset, lookupVersionAsset } from "../../records/releases.ts";
+import { isLegacyStableDesktop, legacyUpdaterEvidence } from "../../releases/legacy-evidence.ts";
 import {
   buildReleasesManifest,
   buildVersionManifest,
@@ -137,10 +138,14 @@ async function serveUpdater(context: RouterContext, app: string): Promise<Respon
   const { env, url } = context;
   const db = getDb(env);
   const bucket = env.RELEASE_BUCKET;
-  const current = db ? await lookupStableAsset(db, app, "desktop", "updater.json") : undefined;
+  const current = db
+    ? await lookupStableAsset(db, app, "desktop", "updater.json", bucket)
+    : undefined;
   if (current?.kind === "found") {
     const object = await bucket?.get(current.asset.objectKey);
-    if (!object) return readError("Updater manifest not found");
+    if (!object || (current.objectVersion && object.version !== current.objectVersion)) {
+      return readError("Updater manifest not found");
+    }
     const manifest = updaterBody(await object.text());
     return manifest
       ? rewriteUpdater(manifest, url.origin)
@@ -149,12 +154,17 @@ async function serveUpdater(context: RouterContext, app: string): Promise<Respon
   if (current?.kind === "blocked" || app !== LEGACY_APP_ID)
     return readError("Updater manifest not found");
 
-  async function lookupLegacyVersion(manifest: UpdaterManifest): Promise<boolean> {
+  async function lookupLegacyVersion(manifest: UpdaterManifest, stored: boolean): Promise<boolean> {
     const version = legacyVersion(manifest.version);
+    if (!version) return false;
+    const ownership =
+      db && (await lookupVersionAsset(db, app, "desktop", version, "updater.json", bucket)).kind;
+    if (!ownership || ownership === "missing") return true;
+    if (ownership !== "draft") return false;
+    const sources = { env, githubRepo: context.githubRepo, origin: url.origin };
     return (
-      !!version &&
-      (!db ||
-        (await lookupVersionAsset(db, app, "desktop", version, "updater.json")).kind === "missing")
+      (stored && Boolean(legacyUpdaterEvidence(manifest, url.origin)?.files.size)) ||
+      isLegacyStableDesktop(sources, version)
     );
   }
 
@@ -162,7 +172,8 @@ async function serveUpdater(context: RouterContext, app: string): Promise<Respon
   if (object) {
     const manifest = updaterBody(await object.text());
     if (!manifest) return readError("Invalid updater manifest", 502);
-    if (!(await lookupLegacyVersion(manifest))) return readError("Updater manifest not found");
+    if (!(await lookupLegacyVersion(manifest, true)))
+      return readError("Updater manifest not found");
     return rewriteUpdater(manifest, url.origin);
   }
 
@@ -173,6 +184,6 @@ async function serveUpdater(context: RouterContext, app: string): Promise<Respon
   if (!upstream.ok) return readError("Updater manifest not found", upstream.status);
   const manifest = updaterBody(await upstream.text());
   if (!manifest) return readError("Invalid updater manifest", 502);
-  if (!(await lookupLegacyVersion(manifest))) return readError("Updater manifest not found");
+  if (!(await lookupLegacyVersion(manifest, false))) return readError("Updater manifest not found");
   return rewriteUpdater(manifest, url.origin, true);
 }

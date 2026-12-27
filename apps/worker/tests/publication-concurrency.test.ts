@@ -20,9 +20,9 @@ function promiseLatch() {
 function setup() {
   const db = createTestD1();
   const bucket = createPublicationR2();
-  seedApp(db);
+  seedApp(db, "sampleapp");
   const input: UpsertDraftInput = {
-    app: "inkpoint",
+    app: "sampleapp",
     category: "desktop",
     channel: "stable",
     version: "1.3.0",

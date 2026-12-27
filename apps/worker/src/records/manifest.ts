@@ -18,6 +18,7 @@ import {
 } from "@jiaqili/downloads-contract";
 import { formatBytes } from "../shared/format-bytes.ts";
 import { compareStableChannelVersions, isStableVersion } from "../releases/semver.ts";
+import type { CatalogRecord } from "./releases.ts";
 
 function tagNameFor(record: ReleaseRecord): string {
   if (record.tagName) return record.tagName;
@@ -56,10 +57,10 @@ export function toReleaseInfo(record: ReleaseRecord, baseUrl: string): ReleaseIn
 export const RELEASE_CATEGORIES = ["desktop", "android", "ios"] as const;
 
 export function newestStableRelease(
-  records: ReleaseRecord[],
+  records: CatalogRecord[],
   category: ReleaseCategory,
-): ReleaseRecord | undefined {
-  return records
+): CatalogRecord | undefined {
+  const selected = records
     .filter(
       (record) =>
         record.status === "published" &&
@@ -68,11 +69,13 @@ export function newestStableRelease(
     )
     .toSorted(
       (a, b) =>
+        Number(Boolean(a.legacyBaseline)) - Number(Boolean(b.legacyBaseline)) ||
         compareStableChannelVersions(b.version, a.version) ||
         b.createdAt.localeCompare(a.createdAt) ||
         b.id.localeCompare(a.id),
     )
     .at(0);
+  return selected?.unavailable ? undefined : selected;
 }
 
 function latestSummary(release: ReleaseInfo | undefined): PlatformLatestSummary | undefined {
@@ -164,7 +167,11 @@ function pickDesktopAsset(
 ): ReleaseRecord["assets"][number] | undefined {
   return record.assets
     .filter((asset) => asset.primary && match(asset.platform, asset.arch))
-    .toSorted((a, b) => (ARCH_PRIORITY[a.arch] ?? 3) - (ARCH_PRIORITY[b.arch] ?? 3))[0];
+    .toSorted(
+      (a, b) =>
+        (ARCH_PRIORITY[a.arch] ?? 3) - (ARCH_PRIORITY[b.arch] ?? 3) ||
+        (a.fileName < b.fileName ? -1 : a.fileName > b.fileName ? 1 : 0),
+    )[0];
 }
 
 function toPlatformAsset(

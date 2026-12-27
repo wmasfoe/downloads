@@ -9,6 +9,7 @@ import type { RouterContext } from "../context.ts";
 import { renderAppIndexHtml } from "../../portal.ts";
 import { getDb, LEGACY_APP_ID, listApps } from "../../records/apps.ts";
 import { clearReleaseCache } from "../../distribution/github-releases.ts";
+import { bearerToken, matchesSecret } from "../../records/tokens.ts";
 import { SUPPORTED_APPS } from "../config.ts";
 import { defaultPurgeUrls, distributionOrigins, purgeEdgeCache } from "../purge.ts";
 
@@ -49,11 +50,11 @@ export async function handleSystemRoutes(context: RouterContext): Promise<Respon
       });
     }
 
-    const authHeader = request.headers.get("Authorization");
-    const tokenHeader = request.headers.get("X-Purge-Token");
-    const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
-    const token = tokenHeader || bearer || url.searchParams.get("token");
-    if (!env.PURGE_TOKEN || token !== env.PURGE_TOKEN) {
+    const token = request.headers.get("X-Purge-Token") ?? bearerToken(request);
+    const queryCredential = [...url.searchParams.keys()].some(
+      (key) => key.toLowerCase() === "token",
+    );
+    if (queryCredential || !matchesSecret(token, env.PURGE_TOKEN)) {
       return respond(Response.json({ error: "Unauthorized" }, { status: 401 }));
     }
 

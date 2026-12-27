@@ -34,14 +34,14 @@ const updater: CreateReleaseAssetInput = {
 function fixture() {
   const db = createTestD1();
   const bucket = createPublicationR2();
-  seedApp(db);
+  seedApp(db, "sampleapp");
   seedApp(db, "otherapp");
   return {
     db,
     bucket,
     draft(overrides: Partial<UpsertDraftInput> = {}) {
       return upsertDraft(db, {
-        app: "inkpoint",
+        app: "sampleapp",
         version: "1.2.3",
         category: "desktop",
         channel: "stable",
@@ -49,7 +49,7 @@ function fixture() {
         ...overrides,
       });
     },
-    complete(id: string, app = "inkpoint") {
+    complete(id: string, app = "sampleapp") {
       return completeRelease(db, bucket, app, id);
     },
     async ship(overrides: Partial<UpsertDraftInput> = {}, bytes = "binary") {
@@ -70,9 +70,11 @@ describe("draft generations", () => {
       {
         fileName: dmg.fileName,
         arch: "arm64",
-        objectKey: ["release-staging/inkpoint/desktop/stable/1.2.3", release.id, dmg.fileName].join(
-          "/",
-        ),
+        objectKey: [
+          "release-staging/sampleapp/desktop/stable/1.2.3",
+          release.id,
+          dmg.fileName,
+        ].join("/"),
       },
     ]);
   });
@@ -94,8 +96,8 @@ describe("draft generations", () => {
     const stale = [first.id, second.id.split(".")[0]];
     for (const id of stale) {
       await expect(f.complete(id)).rejects.toMatchObject({ status: 409 });
-      await expect(getRelease(f.db, "inkpoint", id)).rejects.toMatchObject({ status: 409 });
-      await expect(yankRelease(f.db, "inkpoint", id)).rejects.toMatchObject({ status: 409 });
+      await expect(getRelease(f.db, "sampleapp", id)).rejects.toMatchObject({ status: 409 });
+      await expect(yankRelease(f.db, "sampleapp", id)).rejects.toMatchObject({ status: 409 });
     }
     await f.bucket.put(first.assets[0].objectKey, "stale upload");
     await expect(f.complete(second.id)).rejects.toMatchObject({ code: "upload_incomplete" });
@@ -132,15 +134,15 @@ describe("completion and public lookup", () => {
       status: 400,
       code: "upload_incomplete",
     });
-    expect((await getRelease(f.db, "inkpoint", release.id))?.status).toBe("draft");
-    expect(await listPublishedReleases(f.db, "inkpoint")).toEqual([]);
-    expect(await listAppReleases(f.db, "inkpoint")).toMatchObject([
+    expect((await getRelease(f.db, "sampleapp", release.id))?.status).toBe("draft");
+    expect(await listPublishedReleases(f.db, "sampleapp")).toEqual([]);
+    expect(await listAppReleases(f.db, "sampleapp")).toMatchObject([
       { status: "draft", assets: [] },
     ]);
-    expect(await lookupVersionAsset(f.db, "inkpoint", "desktop", "1.2.3", dmg.fileName)).toEqual({
+    expect(await lookupVersionAsset(f.db, "sampleapp", "desktop", "1.2.3", dmg.fileName)).toEqual({
       kind: "blocked",
     });
-    expect(await lookupStableRelease(f.db, "inkpoint", "desktop")).toEqual({ kind: "missing" });
+    expect(await lookupStableRelease(f.db, "sampleapp", "desktop")).toEqual({ kind: "missing" });
   });
 
   it("rejects a client checksum mismatch without publishing any assets", async () => {
@@ -154,7 +156,7 @@ describe("completion and public lookup", () => {
     expect([...f.bucket.objects.keys()].every((key) => key.startsWith("release-staging/"))).toBe(
       true,
     );
-    expect(await listPublishedReleases(f.db, "inkpoint")).toEqual([]);
+    expect(await listPublishedReleases(f.db, "sampleapp")).toEqual([]);
   });
 
   it("computes SHA-256 with no R2 checksum or client assertion and validates a correct client assertion", async () => {
@@ -177,7 +179,7 @@ describe("completion and public lookup", () => {
     expect(second).toEqual(first);
     expect(second.assets[0].objectKey).toMatch(/^release-objects\//);
     expect(await (await f.bucket.get(second.assets[0].objectKey))!.text()).toBe("first body");
-    expect(await lookupVersionAsset(f.db, "inkpoint", "desktop", "1.2.3", dmg.fileName)).toEqual({
+    expect(await lookupVersionAsset(f.db, "sampleapp", "desktop", "1.2.3", dmg.fileName)).toEqual({
       kind: "found",
       asset: second.assets[0],
     });
@@ -189,17 +191,17 @@ describe("completion and public lookup", () => {
     await f.ship({ version: "1.2.0", assets: [dmg, updater] });
     await f.ship({ version: "1.4.0-beta.1", channel: "beta", assets: [updater] });
     await f.draft({ version: "1.5.0", assets: [updater] });
-    expect(await lookupStableRelease(f.db, "inkpoint", "desktop")).toEqual({
+    expect(await lookupStableRelease(f.db, "sampleapp", "desktop")).toEqual({
       kind: "found",
       release: newest,
     });
-    expect(await lookupStableAsset(f.db, "inkpoint", "desktop", updater.fileName)).toEqual({
+    expect(await lookupStableAsset(f.db, "sampleapp", "desktop", updater.fileName)).toEqual({
       kind: "blocked",
     });
-    expect(await f.bucket.get("inkpoint/desktop/updater.json")).toBeNull();
+    expect(await f.bucket.get("sampleapp/desktop/updater.json")).toBeNull();
 
-    await yankRelease(f.db, "inkpoint", newest.id);
-    const recovered = await lookupStableAsset(f.db, "inkpoint", "desktop", updater.fileName);
+    await yankRelease(f.db, "sampleapp", newest.id);
+    const recovered = await lookupStableAsset(f.db, "sampleapp", "desktop", updater.fileName);
     expect(recovered).toMatchObject({ kind: "found", asset: { fileName: updater.fileName } });
     if (recovered.kind !== "found") throw new Error("expected updater");
     expect(recovered.asset.objectKey).toContain("1.2.0");
@@ -208,19 +210,19 @@ describe("completion and public lookup", () => {
   it("does not resurrect a withdrawn release and disallows fallback to a stale pointer", async () => {
     const f = fixture();
     const published = await f.ship({ assets: [updater] });
-    await yankRelease(f.db, "inkpoint", published.id);
-    expect(await yankRelease(f.db, "inkpoint", published.id)).toMatchObject({ status: "yanked" });
-    expect(await listAppReleases(f.db, "inkpoint")).toMatchObject([
+    await yankRelease(f.db, "sampleapp", published.id);
+    expect(await yankRelease(f.db, "sampleapp", published.id)).toMatchObject({ status: "yanked" });
+    expect(await listAppReleases(f.db, "sampleapp")).toMatchObject([
       { status: "yanked", assets: [] },
     ]);
-    expect(await getRelease(f.db, "inkpoint", published.id)).toMatchObject({ status: "yanked" });
+    expect(await getRelease(f.db, "sampleapp", published.id)).toMatchObject({ status: "yanked" });
     await expect(f.complete(published.id)).rejects.toMatchObject({ status: 409 });
-    expect(await lookupStableRelease(f.db, "inkpoint", "desktop")).toEqual({ kind: "blocked" });
+    expect(await lookupStableRelease(f.db, "sampleapp", "desktop")).toEqual({ kind: "blocked" });
     expect(
-      await lookupVersionAsset(f.db, "inkpoint", "desktop", "1.2.3", updater.fileName),
+      await lookupVersionAsset(f.db, "sampleapp", "desktop", "1.2.3", updater.fileName),
     ).toEqual({ kind: "blocked" });
     expect(
-      await lookupVersionAsset(f.db, "inkpoint", "desktop", "1.0.0", updater.fileName),
+      await lookupVersionAsset(f.db, "sampleapp", "desktop", "1.0.0", updater.fileName),
     ).toEqual({ kind: "missing" });
   });
 
@@ -228,12 +230,12 @@ describe("completion and public lookup", () => {
     const f = fixture();
     const later = await f.ship({ version: "1.2.3-rc.10" });
     await f.ship({ version: "1.2.3-rc.2" });
-    expect(await lookupStableRelease(f.db, "inkpoint", "desktop")).toEqual({
+    expect(await lookupStableRelease(f.db, "sampleapp", "desktop")).toEqual({
       kind: "found",
       release: later,
     });
     const final = await f.ship({ version: "1.2.3" });
-    expect(await lookupStableRelease(f.db, "inkpoint", "desktop")).toEqual({
+    expect(await lookupStableRelease(f.db, "sampleapp", "desktop")).toEqual({
       kind: "found",
       release: final,
     });
@@ -243,8 +245,8 @@ describe("completion and public lookup", () => {
     const f = fixture();
     f.db.exec(
       "INSERT INTO releases (id, app_id, version, category, channel, status, created_at, published_at) VALUES " +
-        "('old_published', 'inkpoint', '1.0.0', 'desktop', 'stable', 'published', '2026', '2026')," +
-        "('old_draft', 'inkpoint', '1.2.3', 'desktop', 'stable', 'draft', '2026', NULL)",
+        "('old_published', 'sampleapp', '1.0.0', 'desktop', 'stable', 'published', '2026', '2026')," +
+        "('old_draft', 'sampleapp', '1.2.3', 'desktop', 'stable', 'draft', '2026', NULL)",
     );
     expect(await f.complete("old_published")).toMatchObject({
       id: "old_published",
@@ -254,7 +256,7 @@ describe("completion and public lookup", () => {
     const upgraded = await f.draft();
     expect(upgraded.release.id).toMatch(/^old_draft\./);
     expect(upgraded.created).toBe(false);
-    expect(await yankRelease(f.db, "inkpoint", "old_published")).toMatchObject({
+    expect(await yankRelease(f.db, "sampleapp", "old_published")).toMatchObject({
       id: "old_published",
       status: "yanked",
     });
@@ -263,9 +265,11 @@ describe("completion and public lookup", () => {
   it("propagates database errors instead of classifying them as missing", async () => {
     const f = fixture();
     f.db.exec("DROP TABLE release_assets");
-    await expect(lookupStableRelease(f.db, "inkpoint", "desktop")).rejects.toThrow("no such table");
+    await expect(lookupStableRelease(f.db, "sampleapp", "desktop")).rejects.toThrow(
+      "no such table",
+    );
     await expect(
-      lookupVersionAsset(f.db, "inkpoint", "desktop", "1.2.3", dmg.fileName),
+      lookupVersionAsset(f.db, "sampleapp", "desktop", "1.2.3", dmg.fileName),
     ).rejects.toThrow("no such table");
   });
 });

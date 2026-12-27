@@ -12,9 +12,14 @@ import type {
   ReleaseRecord,
 } from "@jiaqili/downloads-contract";
 import { compareStableChannelVersions } from "../releases/semver.ts";
+import {
+  needsInkpointDesktopValidation,
+  verifyInkpointDesktop,
+} from "../releases/inkpoint-desktop.ts";
 import type { AssetRow, ReleaseRow } from "./db.ts";
 import { RecordError, newId, toReleaseRecord } from "./db.ts";
 import { releaseStagingKey } from "./presign.ts";
+import { LEGACY_APP_ID } from "./apps.ts";
 
 export interface CreateReleaseAssetInput {
   fileName: string;
@@ -44,10 +49,12 @@ export interface UpsertDraftResult {
 interface GenerationRow extends ReleaseRow {
   public_id: string | null;
   draft_fingerprint: string | null;
+  is_legacy_baseline: number;
 }
 
 interface StoredAsset extends AssetRow {
   expected_sha256: string | null;
+  object_version: string | null;
 }
 
 type JoinedRelease = GenerationRow & Omit<StoredAsset, "created_at"> & { asset_created_at: string };
@@ -56,7 +63,7 @@ type WorkerDigestStream = typeof DigestStream;
 
 const RELEASE_WITH_ASSETS = `
   SELECT r.*, a.release_id, a.file_name, a.object_key, a.platform, a.arch,
-         a.content_type, a.size_bytes, a.sha256, a.is_primary, a.expected_sha256,
+         a.content_type, a.size_bytes, a.sha256, a.is_primary, a.expected_sha256, a.object_version,
          a.created_at AS asset_created_at
   FROM releases r
   LEFT JOIN release_assets a ON a.release_id = r.id
@@ -205,6 +212,35 @@ async function storeDraft(
   return { release: serialize(stored), created: !existing };
 }
 
+type ReleaseCoordinate = Pick<UpsertDraftInput, "app" | "category" | "version" | "channel">;
+
+async function findWritableDraft(
+  db: D1Database,
+  coordinate: ReleaseCoordinate,
+): Promise<ReleaseWithAssets | undefined> {
+  const { app, category, version, channel } = coordinate;
+  const rows = await queryReleases(db, "WHERE r.app_id = ? AND r.category = ? AND r.version = ?", [
+    app,
+    category,
+    version,
+  ]);
+  if (rows.some(({ row }) => row.channel !== channel)) {
+    throw conflict("a different channel already owns the public version URL");
+  }
+  const existing = rows[0];
+  if (existing && existing.row.status !== "draft") {
+    throw conflict("release is already " + existing.row.status + "; publish a new version");
+  }
+  return existing;
+}
+
+export async function draftCoordinateState(
+  db: D1Database,
+  coordinate: ReleaseCoordinate,
+): Promise<"available" | "draft"> {
+  return (await findWritableDraft(db, coordinate)) ? "draft" : "available";
+}
+
 /** Repeat the same draft request without invalidating active uploads; changed inputs open a new generation. */
 export async function upsertDraft(
   db: D1Database,
@@ -223,19 +259,7 @@ export async function upsertDraft(
     .toSorted((a, b) => (a.fileName < b.fileName ? -1 : a.fileName > b.fileName ? 1 : 0));
 
   for (let attempt = 0; attempt < 3; attempt++) {
-    const rows = await queryReleases(
-      db,
-      "WHERE r.app_id = ? AND r.category = ? AND r.version = ?",
-      [input.app, input.category, input.version],
-    );
-    if (rows.some(({ row }) => row.channel !== input.channel)) {
-      throw conflict("a different channel already owns the public version URL");
-    }
-
-    const existing = rows[0];
-    if (existing && existing.row.status !== "draft") {
-      throw conflict("release is already " + existing.row.status + "; publish a new version");
-    }
+    const existing = await findWritableDraft(db, input);
 
     const metadata = {
       notes: input.notes ?? existing?.row.notes ?? null,
@@ -264,10 +288,10 @@ function incomplete(message: string): RecordError {
 
 async function copyVerifiedArtifact(
   bucket: R2Bucket,
-  asset: StoredAsset,
+  asset: { file_name: string; content_type: string; expected_sha256: string | null },
   source: R2ObjectBody,
   key: string,
-): Promise<{ key: string; size: number; sha256: string }> {
+): Promise<{ key: string; size: number; sha256: string; objectVersion: string }> {
   // Both destinations consume each chunk before the next read, keeping memory bounded even if R2 is slow.
   const transfer = new FixedLengthStream(source.size);
   const output = transfer.writable.getWriter();
@@ -317,7 +341,7 @@ async function copyVerifiedArtifact(
   ) {
     throw incomplete("upload verification failed for " + asset.file_name);
   }
-  return { key, size: copied.size, sha256 };
+  return { key, size: copied.size, sha256, objectVersion: copied.version };
 }
 
 function immutableKey(row: GenerationRow, attempt: string, fileName: string): string {
@@ -338,6 +362,7 @@ export async function completeRelease(
   bucket: R2Bucket,
   app: string,
   releaseId: string,
+  checkCoordinate?: (draft: ReleaseRecord) => Promise<void>,
 ): Promise<ReleaseRecord> {
   const release = await getReleaseGeneration(db, app, releaseId);
   if (!release) {
@@ -356,11 +381,13 @@ export async function completeRelease(
   const attempt = newId("copy");
   const keys = assets.map((asset) => immutableKey(row, attempt, asset.file_name));
   const updates: D1PreparedStatement[] = [];
+  const copiedAssets: StoredAsset[] = [];
   const attemptedKeys: string[] = [];
   const cleanup = async () => {
     if (attemptedKeys.length > 0) await bucket.delete(attemptedKeys).catch(() => undefined);
   };
   try {
+    await checkCoordinate?.(serialize(release));
     const missing: string[] = [];
     for (const asset of assets) {
       if (!(await bucket.head(asset.object_key))) missing.push(asset.file_name);
@@ -373,6 +400,12 @@ export async function completeRelease(
       const key = keys[index];
       attemptedKeys.push(key);
       const copied = await copyVerifiedArtifact(bucket, asset, source, key);
+      copiedAssets.push({
+        ...asset,
+        object_key: copied.key,
+        size_bytes: copied.size,
+        sha256: copied.sha256,
+      });
       updates.push(
         db
           .prepare(
@@ -383,6 +416,13 @@ export async function completeRelease(
           .bind(copied.key, copied.size, copied.sha256, row.id, asset.file_name, row.id, releaseId),
       );
     }
+    if (needsInkpointDesktopValidation(app, row.category, row.channel)) {
+      await verifyInkpointDesktop(
+        bucket,
+        serialize({ row: { ...row, status: "published" }, assets: copiedAssets }),
+      );
+    }
+    await checkCoordinate?.(serialize(release));
   } catch (error) {
     await cleanup();
     const latest = await getReleaseGeneration(db, app, releaseId);
@@ -406,16 +446,197 @@ export async function completeRelease(
   throw conflict("release changed or was yanked during publication");
 }
 
+export function legacyBaselineImportKey(version: string, fileName: string): string {
+  return `release-baseline-imports/inkpoint/desktop/${version}/${fileName}`;
+}
+
+export async function approveDesktopBaseline(
+  db: D1Database,
+  bucket: R2Bucket,
+  input: UpsertDraftInput,
+): Promise<ReleaseRecord> {
+  const { app, version, category, assets } = input;
+  const matches = await queryReleases(
+    db,
+    "WHERE r.app_id = ? AND r.category = ? AND r.version = ?",
+    [app, category, version],
+  );
+  if (matches.length > 1 || matches.some(({ row }) => row.status !== "draft")) {
+    throw conflict("baseline version already has a publication or withdrawal record");
+  }
+
+  const existing = matches[0]?.row;
+  const id = existing?.id ?? newId("rel");
+  const publicId = id + "." + newId("gen");
+  const now = new Date().toISOString();
+  const row: GenerationRow = {
+    id,
+    public_id: publicId,
+    draft_fingerprint: null,
+    is_legacy_baseline: 1,
+    app_id: app,
+    category,
+    version,
+    channel: "stable",
+    status: "published",
+    tag_name: input.tagName ?? null,
+    release_notes_url: input.releaseNotesUrl ?? null,
+    notes: input.notes ?? null,
+    created_at: now,
+    published_at: now,
+  };
+  const attempt = newId("copy");
+  const attemptedKeys: string[] = [];
+  const copiedAssets: StoredAsset[] = [];
+  const cleanup = async () => {
+    if (attemptedKeys.length > 0) await bucket.delete(attemptedKeys).catch(() => undefined);
+  };
+  try {
+    for (const asset of assets.toSorted((a, b) => a.fileName.localeCompare(b.fileName, "en"))) {
+      const source = await bucket.get(legacyBaselineImportKey(version, asset.fileName));
+      if (!source || !asset.sha256)
+        throw incomplete(`missing baseline file or digest for ${asset.fileName}`);
+      const key = immutableKey(row, attempt, asset.fileName);
+      attemptedKeys.push(key);
+      const copied = await copyVerifiedArtifact(
+        bucket,
+        {
+          file_name: asset.fileName,
+          content_type: asset.contentType,
+          expected_sha256: asset.sha256,
+        },
+        source,
+        key,
+      );
+      copiedAssets.push({
+        release_id: id,
+        file_name: asset.fileName,
+        object_key: key,
+        platform: asset.platform,
+        arch: asset.arch,
+        content_type: asset.contentType,
+        size_bytes: copied.size,
+        sha256: copied.sha256,
+        expected_sha256: asset.sha256,
+        object_version: copied.objectVersion,
+        is_primary: asset.isPrimary ? 1 : 0,
+        created_at: now,
+      });
+    }
+    await verifyInkpointDesktop(bucket, serialize({ row, assets: copiedAssets }));
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
+
+  const claim = existing
+    ? db
+        .prepare(
+          `UPDATE releases SET public_id = ?, draft_fingerprint = NULL, is_legacy_baseline = 1,
+            channel = 'stable', status = 'published', tag_name = ?, release_notes_url = ?, notes = ?, published_at = ?
+         WHERE id = ? AND status = 'draft' AND public_id IS ? AND NOT EXISTS (
+           SELECT 1 FROM releases WHERE app_id = ? AND category = ? AND version = ? AND id <> ?
+         )`,
+        )
+        .bind(
+          publicId,
+          row.tag_name,
+          row.release_notes_url,
+          row.notes,
+          now,
+          id,
+          existing.public_id,
+          app,
+          category,
+          version,
+          id,
+        )
+    : db
+        .prepare(
+          `INSERT INTO releases (id, public_id, is_legacy_baseline, app_id, category, version, channel,
+           status, tag_name, release_notes_url, notes, created_at, published_at)
+         SELECT ?, ?, 1, ?, ?, ?, 'stable', 'published', ?, ?, ?, ?, ?
+         WHERE NOT EXISTS (SELECT 1 FROM releases WHERE app_id = ? AND category = ? AND version = ?)`,
+        )
+        .bind(
+          id,
+          publicId,
+          app,
+          category,
+          version,
+          row.tag_name,
+          row.release_notes_url,
+          row.notes,
+          now,
+          now,
+          app,
+          category,
+          version,
+        );
+  const removeDraftAssets = db
+    .prepare(
+      "DELETE FROM release_assets WHERE release_id = ? AND EXISTS (SELECT 1 FROM releases WHERE id = ? AND public_id = ?)",
+    )
+    .bind(id, id, publicId);
+  const addAsset = db.prepare(
+    `INSERT INTO release_assets (release_id, file_name, object_key, platform, arch, content_type,
+       size_bytes, sha256, expected_sha256, object_version, is_primary, created_at)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+     WHERE EXISTS (SELECT 1 FROM releases WHERE id = ? AND public_id = ?)`,
+  );
+  // With an unknown D1 outcome, retain the objects in case the transaction committed.
+  const [result] = await db.batch([
+    claim,
+    removeDraftAssets,
+    ...copiedAssets.map((asset) =>
+      addAsset.bind(
+        id,
+        asset.file_name,
+        asset.object_key,
+        asset.platform,
+        asset.arch,
+        asset.content_type,
+        asset.size_bytes,
+        asset.sha256,
+        asset.expected_sha256,
+        asset.object_version,
+        asset.is_primary,
+        now,
+        id,
+        publicId,
+      ),
+    ),
+  ]);
+  if (result.meta.changes === 0) {
+    await cleanup();
+    throw conflict("baseline version changed during approval");
+  }
+  return serialize({ row, assets: copiedAssets });
+}
+
+export async function listDesktopBaselines(db: D1Database, app: string): Promise<ReleaseRecord[]> {
+  return (await queryReleases(db, "WHERE r.app_id = ? AND r.is_legacy_baseline = 1", [app])).map(
+    serialize,
+  );
+}
+
 export async function yankRelease(
   db: D1Database,
   app: string,
   releaseId: string,
+  legacyBaseline = false,
 ): Promise<ReleaseRecord> {
   const release = await getReleaseGeneration(db, app, releaseId);
   if (!release) {
     throw new RecordError("release " + releaseId + " not found for app " + app, {
       status: 404,
       code: "not_found",
+    });
+  }
+  if (Boolean(release.row.is_legacy_baseline) !== legacyBaseline) {
+    throw new RecordError("release cannot be withdrawn through this route", {
+      status: 403,
+      code: "forbidden",
     });
   }
 
@@ -436,15 +657,49 @@ export async function listPublishedReleases(db: D1Database, app: string): Promis
   );
 }
 
-export async function listAppReleases(db: D1Database, app: string): Promise<ReleaseRecord[]> {
-  return (await queryReleases(db, "WHERE r.app_id = ?", [app])).map((record) =>
-    serialize({ ...record, assets: record.row.status === "published" ? record.assets : [] }),
+export type CatalogRecord = ReleaseRecord & { legacyBaseline?: boolean; unavailable?: boolean };
+
+async function baselineAvailable(record: ReleaseWithAssets, bucket?: R2Bucket): Promise<boolean> {
+  if (!bucket || record.assets.length === 0) return false;
+  const valid = await Promise.all(
+    record.assets.map(async (asset) => {
+      const object = await bucket.head(asset.object_key);
+      return object && object.version === asset.object_version && object.size === asset.size_bytes;
+    }),
+  );
+  return valid.every(Boolean);
+}
+
+export async function listAppReleases(
+  db: D1Database,
+  app: string,
+  bucket?: R2Bucket,
+): Promise<CatalogRecord[]> {
+  const records = await queryReleases(db, "WHERE r.app_id = ?", [app]);
+  return Promise.all(
+    records.map(async (record) => {
+      const published = record.row.status === "published";
+      const result: CatalogRecord = serialize({
+        ...record,
+        assets: published ? record.assets : [],
+      });
+      if (record.row.is_legacy_baseline) {
+        result.legacyBaseline = true;
+        result.unavailable = published && !(await baselineAvailable(record, bucket));
+      }
+      return result;
+    }),
   );
 }
 
 type NoPublicMatch = { kind: "missing" } | { kind: "blocked" };
-type AssetLookup = { kind: "found"; asset: ReleaseAssetRecord } | NoPublicMatch;
-type StableLookup = { kind: "found"; release: ReleaseRecord } | NoPublicMatch;
+type AssetLookup =
+  | { kind: "found"; asset: ReleaseAssetRecord; objectVersion?: string }
+  | { kind: "draft" }
+  | NoPublicMatch;
+type StableLookup =
+  | { kind: "found"; release: ReleaseRecord; objectVersions?: ReadonlyMap<string, string> }
+  | NoPublicMatch;
 
 export async function lookupVersionAsset(
   db: D1Database,
@@ -452,6 +707,7 @@ export async function lookupVersionAsset(
   category: ReleaseCategory,
   version: string,
   fileName: string,
+  bucket?: R2Bucket,
 ): Promise<AssetLookup> {
   const records = await queryReleases(
     db,
@@ -461,16 +717,27 @@ export async function lookupVersionAsset(
   if (records.length === 0) return { kind: "missing" };
   // Older databases may contain both channels for this URL. Stable has priority even after withdrawal.
   const record = records.find(({ row }) => row.channel === "stable") ?? records[0];
+  if (app === LEGACY_APP_ID && records.every(({ row }) => row.status === "draft"))
+    return { kind: "draft" };
+  if (
+    record.row.is_legacy_baseline &&
+    record.row.status === "published" &&
+    !(await baselineAvailable(record, bucket))
+  )
+    return { kind: "blocked" };
   const asset =
     record.row.status === "published" &&
     serialize(record).assets.find((item) => item.fileName === fileName);
-  return asset ? { kind: "found", asset } : { kind: "blocked" };
+  if (!asset) return { kind: "blocked" };
+  const objectVersion = record.assets.find((item) => item.file_name === fileName)?.object_version;
+  return objectVersion ? { kind: "found", asset, objectVersion } : { kind: "found", asset };
 }
 
 export async function lookupStableRelease(
   db: D1Database,
   app: string,
   category: ReleaseCategory,
+  bucket?: R2Bucket,
 ): Promise<StableLookup> {
   // Select release state and assets from the same D1 snapshot during publish or yank.
   const records = await queryReleases(
@@ -484,11 +751,19 @@ export async function lookupStableRelease(
     .filter(({ row }) => row.status === "published")
     .toSorted(
       ({ row: a }, { row: b }) =>
+        a.is_legacy_baseline - b.is_legacy_baseline ||
         compareStableChannelVersions(b.version, a.version) ||
         b.created_at.localeCompare(a.created_at) ||
         b.id.localeCompare(a.id),
     )[0];
-  return current ? { kind: "found", release: serialize(current) } : { kind: "blocked" };
+  if (!current) return { kind: "blocked" };
+  const release = serialize(current);
+  if (!current.row.is_legacy_baseline) return { kind: "found", release };
+  if (!(await baselineAvailable(current, bucket))) return { kind: "blocked" };
+  const objectVersions = new Map(
+    current.assets.map((asset) => [asset.file_name, asset.object_version!]),
+  );
+  return { kind: "found", release, objectVersions };
 }
 
 export async function lookupStableAsset(
@@ -496,9 +771,12 @@ export async function lookupStableAsset(
   app: string,
   category: ReleaseCategory,
   fileName: string,
+  bucket?: R2Bucket,
 ): Promise<AssetLookup> {
-  const selected = await lookupStableRelease(db, app, category);
+  const selected = await lookupStableRelease(db, app, category, bucket);
   if (selected.kind !== "found") return selected;
   const asset = selected.release.assets.find((item) => item.fileName === fileName);
-  return asset ? { kind: "found", asset } : { kind: "blocked" };
+  if (!asset) return { kind: "blocked" };
+  const objectVersion = selected.objectVersions?.get(fileName);
+  return objectVersion ? { kind: "found", asset, objectVersion } : { kind: "found", asset };
 }

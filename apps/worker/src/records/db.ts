@@ -64,7 +64,7 @@ export interface AssetRow {
 /** 发布记录层抛出的、可直接映射为 HTTP 状态码的错误。 */
 export class RecordError extends Error {
   readonly status: number;
-  readonly code: "conflict" | "not_found" | "invalid_request" | "upload_incomplete";
+  readonly code: "conflict" | "forbidden" | "not_found" | "invalid_request" | "upload_incomplete";
 
   constructor(
     message: string,

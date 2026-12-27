@@ -8,6 +8,7 @@ import { selectDesktopManifestAsset } from "../../distribution/platform-assets.t
 import { getDb, LEGACY_APP_ID } from "../../records/apps.ts";
 import { desktopSlug, findLatestAsset, matchDesktopSlot } from "../../records/manifest.ts";
 import { lookupStableRelease, lookupVersionAsset } from "../../records/releases.ts";
+import { legacyFileEvidence, readLegacyUpdaterEvidence } from "../../releases/legacy-evidence.ts";
 import {
   buildReleasesManifest,
   legacyVersion,
@@ -93,7 +94,7 @@ async function serveLatest(
 ): Promise<Response> {
   const { env, request, trackDownload } = context;
   const db = getDb(env);
-  const current = db ? await lookupStableRelease(db, app, category) : undefined;
+  const current = db ? await lookupStableRelease(db, app, category, env.RELEASE_BUCKET) : undefined;
   if (current?.kind === "found") {
     const selected = findLatestAsset([current.release], slug, category);
     if (!selected) return missingArtifact(category, app);
@@ -101,6 +102,7 @@ async function serveLatest(
       customFileName: selected.fileName,
       contentType: getMimeType(selected.fileName),
       isImmutable: false,
+      objectVersion: current.objectVersions?.get(selected.fileName),
     });
     if (!response) return missingArtifact(category, app);
     if (response.ok) trackDownload(app, selected.version, selected.fileName);
@@ -128,26 +130,29 @@ async function serveLegacyLatest(
   const publishedVersion = manifest?.[category]?.version;
   const version = publishedVersion && legacyVersion(publishedVersion);
   const filename = metadata?.fileName;
-  const canReadVersion =
-    version &&
-    (!db ||
-      (await lookupVersionAsset(db, app, category, version, filename ?? "")).kind === "missing");
+  const ownership =
+    version && db
+      ? (await lookupVersionAsset(db, app, category, version, filename ?? "", env.RELEASE_BUCKET))
+          .kind
+      : "missing";
+  const canReadVersion = version && (ownership === "missing" || ownership === "draft");
 
   if (canReadVersion && filename) {
     const keys = [`${app}/${category}/${version}/${filename}`];
-    if (category === "android") {
+    if (category === "android" && ownership === "missing") {
       keys.push(
         `${app}/android/${version}/Inkpoint_${version}.apk`,
         `${app}/android/${version}/app-debug.apk`,
         `${app}/android/${version}/inkpoint-${version}.apk`,
       );
-    } else if (category === "ios") {
+    } else if (category === "ios" && ownership === "missing") {
       keys.push(`${app}/ios/${version}/latest.ipa`);
     }
     const hit = await serveFirstR2BucketObject(env.RELEASE_BUCKET, keys, request, {
       customFileName: filename,
       contentType: getMimeType(filename),
       isImmutable: false,
+      objectSize: ownership === "draft" && metadata?.sizeBytes ? metadata.sizeBytes : undefined,
     });
     if (hit) {
       if (hit.response.ok) trackDownload(app, version, filename);
@@ -165,7 +170,7 @@ async function serveLegacyLatest(
         .prepare("SELECT 1 FROM releases WHERE app_id = ? AND category = ? LIMIT 1")
         .bind(app, category)
         .first()));
-  if ((canReadVersion && filename) || unversionedLegacy) {
+  if ((canReadVersion && filename && ownership === "missing") || unversionedLegacy) {
     const aliases =
       category === "desktop"
         ? (LEGACY_DESKTOP_ALIASES[slug] ?? []).map((key) => `${app}/desktop/${key}`)
@@ -198,22 +203,44 @@ async function serveLegacyLatest(
     return matchDesktopSlot(slug, platform, arch);
   });
   if (!latest || !asset) return missingArtifact(category, app);
-  if (
+  const selectedOwnership =
     db &&
-    (await lookupVersionAsset(db, app, category, latest.version, asset.fileName)).kind !== "missing"
-  ) {
+    (
+      await lookupVersionAsset(
+        db,
+        app,
+        category,
+        latest.version,
+        asset.fileName,
+        env.RELEASE_BUCKET,
+      )
+    ).kind;
+  // The history filters shadowed draft entries down to their proven legacy files.
+  if (selectedOwnership === "found" || selectedOwnership === "blocked") {
     return missingArtifact(category, app);
   }
-  const response = await serveR2BucketObject(
-    env.RELEASE_BUCKET,
-    `${app}/${category}/${latest.version}/${asset.fileName}`,
-    request,
-    {
-      customFileName: asset.fileName,
-      contentType: getMimeType(asset.fileName),
-      isImmutable: false,
-    },
-  );
+  const evidence =
+    selectedOwnership === "draft"
+      ? await legacyFileEvidence(
+          { env, githubRepo, origin: url.origin },
+          category,
+          latest.version,
+          asset.fileName,
+        )
+      : ({ kind: "r2", size: undefined } as const);
+  const response =
+    evidence?.kind === "r2" &&
+    (await serveR2BucketObject(
+      env.RELEASE_BUCKET,
+      `${app}/${category}/${latest.version}/${asset.fileName}`,
+      request,
+      {
+        customFileName: asset.fileName,
+        contentType: getMimeType(asset.fileName),
+        isImmutable: false,
+        objectSize: evidence.size,
+      },
+    ));
   if (response) {
     if (response.ok) trackDownload(app, latest.version, asset.fileName);
     return response;
@@ -238,7 +265,9 @@ async function serveInstallScript(
     ? "text/plain; charset=utf-8"
     : "text/x-shellscript; charset=utf-8";
   const options = { customFileName: fileName, contentType, isImmutable: false };
-  const current = db ? await lookupStableRelease(db, app, "desktop") : undefined;
+  const current = db
+    ? await lookupStableRelease(db, app, "desktop", env.RELEASE_BUCKET)
+    : undefined;
   if (current?.kind === "found") {
     const assets = current.release.assets;
     const asset =
@@ -246,12 +275,37 @@ async function serveInstallScript(
       assets.find((item) => item.fileName === alias);
     if (!asset) return readError("Install script not found");
     return (
-      (await serveR2BucketObject(env.RELEASE_BUCKET, asset.objectKey, request, options)) ??
-      readError("Install script not found")
+      (await serveR2BucketObject(env.RELEASE_BUCKET, asset.objectKey, request, {
+        ...options,
+        objectVersion: current.objectVersions?.get(asset.fileName),
+      })) ?? readError("Install script not found")
     );
   }
   if (app !== LEGACY_APP_ID || current?.kind === "blocked")
     return readError("Install script not found");
+
+  if (db) {
+    const metadataVersion = (await readLegacyVersion(env))?.desktop?.version;
+    const updater = await readLegacyUpdaterEvidence({
+      env,
+      githubRepo,
+      origin: context.url.origin,
+    });
+    const versions = new Set([metadataVersion && legacyVersion(metadataVersion), updater?.version]);
+    for (const version of versions) {
+      if (!version) continue;
+      const ownership = await lookupVersionAsset(
+        db,
+        app,
+        "desktop",
+        version,
+        fileName,
+        env.RELEASE_BUCKET,
+      );
+      if (ownership.kind === "blocked" || ownership.kind === "found")
+        return readError("Install script not found");
+    }
+  }
 
   const keys = [
     `${app}/desktop/${fileName}`,

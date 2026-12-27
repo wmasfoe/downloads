@@ -481,5 +481,30 @@ describe("public read state and isolation", () => {
       success: true,
       purgedUrls: expect.arrayContaining([OLD + "/inkpoint/desktop", NEW + "/inkpoint/desktop"]),
     });
+    del.mockClear();
+    const credentials: HeadersInit[] = [
+      {},
+      { "X-Purge-Token": "test" },
+      { Authorization: "Bearer test" },
+    ];
+    for (const headers of credentials) {
+      expect(
+        (
+          await get({ PURGE_TOKEN: "test" }, "/api/purge-cache?token=test", OLD, {
+            ...req,
+            headers,
+          })
+        ).status,
+      ).toBe(401);
+    }
+    expect(del).not.toHaveBeenCalled();
+    expect(
+      (
+        await get({ PURGE_TOKEN: "test" }, "/api/purge-cache", OLD, {
+          ...req,
+          headers: { Authorization: "Bearer test" },
+        })
+      ).status,
+    ).toBe(200);
   });
 });
