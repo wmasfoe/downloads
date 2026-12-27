@@ -12,7 +12,7 @@ src/
 ├── router.ts                # Ordered route families; order is behavioural, not alphabetical
 ├── router/
 │   ├── context.ts           # Request context: URL parsing, edge cache, respond(), download counting
-│   ├── purge.ts             # The cache URL list shared by /api/purge-cache and publish
+│   ├── purge.ts             # The cache URL list shared by the explicit purge endpoints
 │   └── routes/
 │       ├── publish.ts       # /api/publish/* and /api/admin/* (auth, no caching, no CORS)
 │       ├── system.ts        # /api/purge-cache, the HTML app index, the gateway description
@@ -42,6 +42,9 @@ Route order matters: `publish.ts` must run before `manifest-api.ts`, otherwise
 implements the small slice of R2 the code uses (including `R2ObjectBody` shape and checksums). The
 record-store tests therefore exercise real SQL — UNIQUE constraints, upserts, `changes` counts —
 instead of a hand-written mock.
+
+`tests/publication-workerd.test.ts` exercises the real workerd runtime with local R2 and D1
+bindings, including streamed checksum validation, baseline reuse, and legacy cache isolation.
 
 ```bash
 pnpm --filter @inkpoint/downloads-worker test

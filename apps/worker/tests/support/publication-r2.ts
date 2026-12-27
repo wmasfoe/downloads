@@ -56,13 +56,19 @@ export function createPublicationR2() {
   const bucket = createFakeR2();
   const write = bucket.put.bind(bucket);
   return Object.assign(bucket, {
-    async put(key: string, body: string | Uint8Array | ReadableStream) {
+    async put(key: string, body: string | Uint8Array | ReadableStream, options?: R2PutOptions) {
       const bytes =
         body instanceof ReadableStream
           ? new Uint8Array(await new Response(body).arrayBuffer())
           : body;
+      const checksum = options?.sha256 ? createHash("sha256").update(bytes).digest() : undefined;
+      if (checksum && checksum.toString("hex") !== options?.sha256) {
+        throw new Error("put: The SHA-256 checksum did not match (10037)");
+      }
       await write(key, bytes);
-      return bucket.objects.get(key)! as unknown as R2Object;
+      const object = bucket.objects.get(key)!;
+      if (checksum) object.checksums = { sha256: Uint8Array.from(checksum).buffer };
+      return object as unknown as R2Object;
     },
     async delete(keys: string[] | string) {
       for (const key of Array.isArray(keys) ? keys : [keys]) bucket.objects.delete(key);

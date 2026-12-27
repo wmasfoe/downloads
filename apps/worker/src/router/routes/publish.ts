@@ -20,7 +20,8 @@ import {
   type ReleaseChannel,
   type ReleasePlatform,
 } from "@jiaqili/downloads-contract";
-import type { RouterContext } from "../context.ts";
+import { decodePathSegment, type RouterContext } from "../context.ts";
+import { clearReleaseCache } from "../../distribution/github-releases.ts";
 import { RecordError } from "../../records/db.ts";
 import { getDb, getApp, LEGACY_APP_ID, listApps, registerApp } from "../../records/apps.ts";
 import { isPresignConfigured, presignPut } from "../../records/presign.ts";
@@ -29,9 +30,11 @@ import {
   completeRelease,
   draftCoordinateState,
   getRelease,
+  legacyBaselineImportKey,
   listDesktopBaselines,
   upsertDraft,
   yankRelease,
+  type DesktopBaselineInput,
 } from "../../records/releases.ts";
 import {
   authenticateAdmin,
@@ -45,7 +48,7 @@ import {
   isLegacyStableDesktop,
 } from "../../releases/legacy-evidence.ts";
 import { isStableVersion } from "../../releases/semver.ts";
-import { purgeAppCaches, purgeAppCacheUrls } from "../purge.ts";
+import { purgeAppCacheUrls } from "../purge.ts";
 
 const CATEGORIES = new Set<ReleaseCategory>(["desktop", "android", "ios"]);
 const CHANNELS = new Set<ReleaseChannel>(["stable", "beta"]);
@@ -377,13 +380,13 @@ async function handleCompleteRelease(
     assertFreeLegacyCoordinate(legacySources(context), app, draft.category, draft.version),
   );
 
-  // 提交后立刻清边缘缓存，新版本对第一个访问者就可见，不必等 TTL。
-  const purged = await purgePublishedApp(context, app);
+  // Public reads bypass the Cache API and consult D1 on each request.
+  if (app === LEGACY_APP_ID) clearReleaseCache();
 
   return json({
     release,
     manifest: { version: release.version, assets: release.assets.length },
-    purgedCount: purged.length,
+    purgedCount: 0,
   });
 }
 
@@ -403,12 +406,120 @@ async function handleYankRelease(
   if (!auth.ok) return json({ error: auth.message, code: auth.code }, auth.status);
 
   const release = await yankRelease(db, app, releaseId);
-  await purgeAppCaches(context.request, context.env, app);
+  if (app === LEGACY_APP_ID) clearReleaseCache();
   return json({ release });
 }
 
-async function purgePublishedApp(context: RouterContext, app: string): Promise<string[]> {
-  return purgeAppCacheUrls(context.request, context.env, app);
+function baselineVersion(raw: unknown): string {
+  const version = validateVersion(raw);
+  if (!isStableVersion(version)) {
+    throw invalidBaselineRequest("baseline requires a final version");
+  }
+  return version;
+}
+
+function requireReleaseBucket(env: RouterContext["env"]): R2Bucket {
+  if (!env.RELEASE_BUCKET) {
+    throw new RecordError("R2 binding RELEASE_BUCKET is missing", {
+      status: 503,
+      code: "invalid_request",
+    });
+  }
+  return env.RELEASE_BUCKET;
+}
+
+async function readDesktopBaselineImport(
+  context: RouterContext,
+  rawVersion: string,
+  rawFileName: string,
+): Promise<Response> {
+  if (context.request.method !== "GET") {
+    return json({ error: "method not allowed", code: "invalid_request" }, 405);
+  }
+  const version = baselineVersion(decodePathSegment(rawVersion));
+  const fileName = validateFileName(decodePathSegment(rawFileName));
+  const object = await requireReleaseBucket(context.env).get(
+    legacyBaselineImportKey(version, fileName),
+  );
+  if (!object) return json({ error: "baseline import not found", code: "not_found" }, 404);
+  return new Response(object.body, {
+    headers: {
+      "Cache-Control": "no-store",
+      "Content-Type": "application/octet-stream",
+      "Content-Length": String(object.size),
+      "X-Content-Type-Options": "nosniff",
+      "X-R2-Object-Version": object.version,
+    },
+  });
+}
+
+function invalidBaselineRequest(message: string): RecordError {
+  return new RecordError(message, { status: 400, code: "invalid_request" });
+}
+
+function normalizeDesktopBaseline(body: Record<string, unknown>): DesktopBaselineInput {
+  const mode = body?.mode === undefined ? "copy" : body.mode;
+  if (mode !== "copy" && mode !== "reuse")
+    throw invalidBaselineRequest("baseline mode must be copy or reuse");
+
+  const version = baselineVersion(body?.version);
+  const assets = normalizeAssets(body.assets).map((asset) => {
+    if (!asset.sha256) throw invalidBaselineRequest("baseline requires the SHA-256 of every file");
+    return { ...asset, sha256: asset.sha256 };
+  });
+  const metadata = {
+    app: LEGACY_APP_ID,
+    category: "desktop",
+    channel: "stable",
+    version,
+    notes: optionalText(body.notes, "notes"),
+    releaseNotesUrl: optionalText(body.releaseNotesUrl, "releaseNotesUrl"),
+    tagName: optionalText(body.tagName, "tagName"),
+  } as const;
+  if (mode === "copy") return { ...metadata, mode, assets };
+
+  const allowedFields = new Set([
+    "version",
+    "mode",
+    "assets",
+    "notes",
+    "releaseNotesUrl",
+    "tagName",
+  ]);
+  if (Object.keys(body).some((key) => !allowedFields.has(key))) {
+    throw invalidBaselineRequest("unexpected field in baseline reuse request");
+  }
+  const allowedAssetFields = new Set([
+    "fileName",
+    "sha256",
+    "platform",
+    "arch",
+    "contentType",
+    "sizeBytes",
+    "objectVersion",
+  ]);
+  const submitted = body.assets as Record<string, unknown>[];
+  return {
+    ...metadata,
+    mode,
+    assets: assets.map((asset, index) => {
+      const entry = submitted[index];
+      const { sizeBytes, objectVersion } = entry;
+      if (
+        Object.keys(entry).some((key) => !allowedAssetFields.has(key)) ||
+        typeof sizeBytes !== "number" ||
+        !Number.isSafeInteger(sizeBytes) ||
+        sizeBytes <= 0 ||
+        typeof objectVersion !== "string" ||
+        !objectVersion.trim()
+      ) {
+        throw invalidBaselineRequest(
+          `invalid baseline size, R2 version or fields for ${asset.fileName}`,
+        );
+      }
+      return { ...asset, sizeBytes, objectVersion };
+    }),
+  };
 }
 
 async function handleDesktopBaselines(
@@ -416,56 +527,38 @@ async function handleDesktopBaselines(
   db: D1Database,
   segments: string[],
 ): Promise<Response> {
-  const { request, env } = context;
-  if (segments[3] !== LEGACY_APP_ID || segments.length > 6) {
+  const { request } = context;
+  if (segments[3] !== LEGACY_APP_ID) {
     return json({ error: "unknown admin route", code: "not_found" }, 404);
   }
   await requireRegisteredApp(db, LEGACY_APP_ID);
+  if (segments.length === 8 && segments[5] === "imports") {
+    return readDesktopBaselineImport(context, segments[6], segments[7]);
+  }
+  if (segments.length > 6) {
+    return json({ error: "unknown admin route", code: "not_found" }, 404);
+  }
   if (segments.length === 5 && request.method === "GET") {
     return json({ releases: await listDesktopBaselines(db, LEGACY_APP_ID) });
   }
   if (segments.length === 6 && request.method === "DELETE") {
     const release = await yankRelease(db, LEGACY_APP_ID, segments[5], true);
-    await purgePublishedApp(context, LEGACY_APP_ID);
+    clearReleaseCache();
     return json({ release });
   }
   if (segments.length !== 5 || request.method !== "POST") {
     return json({ error: "method not allowed", code: "invalid_request" }, 405);
   }
-  if (!env.RELEASE_BUCKET)
-    throw new RecordError("R2 binding RELEASE_BUCKET is missing", {
-      status: 503,
-      code: "invalid_request",
-    });
-  const body =
-    await readJsonBody<
-      Pick<CreateReleaseRequest, "version" | "assets" | "notes" | "releaseNotesUrl" | "tagName">
-    >(request);
-  const version = validateVersion(body?.version);
-  const assets = normalizeAssets(body?.assets);
-  if (!isStableVersion(version) || assets.some((asset) => !asset.sha256)) {
-    throw new RecordError("baseline requires a final version and the SHA-256 of every file", {
-      status: 400,
-      code: "invalid_request",
-    });
-  }
-  if (!(await isLegacyStableDesktop(legacySources(context), version))) {
+  const bucket = requireReleaseBucket(context.env);
+  const input = normalizeDesktopBaseline(await readJsonBody<Record<string, unknown>>(request));
+  if (!(await isLegacyStableDesktop(legacySources(context), input.version))) {
     throw new RecordError("baseline version has no public Inkpoint desktop stable evidence", {
       status: 409,
       code: "conflict",
     });
   }
-  const release = await approveDesktopBaseline(db, env.RELEASE_BUCKET, {
-    app: LEGACY_APP_ID,
-    category: "desktop",
-    channel: "stable",
-    version,
-    assets,
-    notes: optionalText(body.notes, "notes"),
-    releaseNotesUrl: optionalText(body.releaseNotesUrl, "releaseNotesUrl"),
-    tagName: optionalText(body.tagName, "tagName"),
-  });
-  await purgePublishedApp(context, LEGACY_APP_ID);
+  const release = await approveDesktopBaseline(db, bucket, input);
+  clearReleaseCache();
   return json({ release }, 201);
 }
 
@@ -590,7 +683,7 @@ export async function handlePublishRoutes(context: RouterContext): Promise<Respo
         });
       const auth = await authenticatePublish(db, request, app, "purge", context.ctx);
       if (!auth.ok) return json({ error: auth.message, code: auth.code }, auth.status);
-      const purged = await purgePublishedApp(context, app);
+      const purged = await purgeAppCacheUrls(context.request, context.env, app);
       return json({ purged });
     }
 

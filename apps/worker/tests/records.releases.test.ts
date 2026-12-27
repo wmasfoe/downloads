@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   completeRelease,
   getRelease,
@@ -161,12 +161,14 @@ describe("completion and public lookup", () => {
 
   it("computes SHA-256 with no R2 checksum or client assertion and validates a correct client assertion", async () => {
     const f = fixture();
+    const head = vi.spyOn(f.bucket, "head");
     const sha256 = createHash("sha256").update("binary").digest("hex");
     const published = await f.ship({ assets: [dmg, { ...updater, sha256 }] });
     expect(published.assets).toMatchObject([
       { sizeBytes: 6, sha256 },
       { sizeBytes: 6, sha256 },
     ]);
+    expect(head).not.toHaveBeenCalled();
   });
 
   it("will not change immutable bytes after a staging overwrite and subsequent completion", async () => {
