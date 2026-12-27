@@ -238,9 +238,23 @@ function action(
 }
 
 it("installs both public npm packages with their release metadata and license", async () => {
-  for (const [name, directory, dependencies] of [
-    ["@jiaqili/downloads-contract", "contract", {}],
-    ["@jiaqili/downloads", "client", { "@jiaqili/downloads-contract": "0.1.0" }],
+  const { version: contractVersion } = JSON.parse(
+    await readFile(join(repo, "packages/contract/package.json"), "utf8"),
+  ) as { version: string };
+  const { version: clientVersion } = JSON.parse(
+    await readFile(join(repo, "packages/client/package.json"), "utf8"),
+  ) as { version: string };
+  expect(contractVersion).toMatch(/\S/);
+  expect(clientVersion).toBe(contractVersion);
+
+  for (const [name, directory, version, dependencies] of [
+    ["@jiaqili/downloads-contract", "contract", contractVersion, {}],
+    [
+      "@jiaqili/downloads",
+      "client",
+      clientVersion,
+      { "@jiaqili/downloads-contract": contractVersion },
+    ],
   ] as const) {
     const installed = join(nodeApp, "node_modules", name);
     const manifest = await readFile(join(installed, "package.json"), "utf8");
@@ -248,7 +262,7 @@ it("installs both public npm packages with their release metadata and license", 
     const pkg = JSON.parse(manifest);
     expect(pkg).toMatchObject({
       name,
-      version: "0.1.0",
+      version,
       license: "GPL-3.0-or-later",
       publishConfig: { access: "public" },
       repository: {
