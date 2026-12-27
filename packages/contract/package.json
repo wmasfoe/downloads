@@ -1,6 +1,6 @@
 {
   "name": "@jiaqili/downloads-contract",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "GPL-3.0-or-later",
   "description": "Shared types, platform rules and route builders for the Inkpoint download center.",
   "repository": {
