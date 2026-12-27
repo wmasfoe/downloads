@@ -6,3 +6,4 @@ coverage/
 pnpm-lock.yaml
 *.min.js
 action/publish.mjs
+apps/publish-service/worker-configuration.d.ts

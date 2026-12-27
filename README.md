@@ -287,10 +287,11 @@ R2 bucket. Production deployment to the new `downloads` Worker requires a new `w
 at a commit already on `main` and approval in the `production` Environment. The workflow runs the
 build, type check and tests, verifies the bindings, and applies D1 migrations before deploying.
 
-The new production Worker starts without a public route or workers.dev URL. The existing
-`inkpoint-distribution` Worker keeps serving `download.jiaqi.im` during the separate rollout.
-See the [Worker deployment guide](docs/worker-deployment.md) for environment setup, dedicated
-credentials, tag protection and local dry runs.
+Both production Custom Domains, `downloads.jiaqi.im` and `download.jiaqi.im`, are attached to
+`downloads` in Cloudflare. See the [Worker deployment guide](docs/worker-deployment.md) for
+environment setup, dedicated credentials, tag protection and local dry runs. See the
+[Inkpoint desktop publishing service](docs/desktop-publish-service.md) for the separately deployed
+machine endpoint and its Service Binding.
 
 For local development, run `pnpm --filter @inkpoint/downloads-worker dev` after `pnpm install`
 and `pnpm build`.

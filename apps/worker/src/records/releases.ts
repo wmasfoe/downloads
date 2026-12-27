@@ -405,9 +405,14 @@ export async function completeRelease(
   app: string,
   releaseId: string,
   checkCoordinate?: (draft: ReleaseRecord) => Promise<void>,
+  expectedCategory?: ReleaseCategory,
 ): Promise<ReleaseRecord> {
   const release = await getReleaseGeneration(db, app, releaseId);
-  if (!release) {
+  if (
+    !release ||
+    (expectedCategory !== undefined &&
+      (release.row.app_id !== app || release.row.category !== expectedCategory))
+  ) {
     throw new RecordError("release " + releaseId + " not found for app " + app, {
       status: 404,
       code: "not_found",

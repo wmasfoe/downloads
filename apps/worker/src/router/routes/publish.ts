@@ -290,7 +290,11 @@ async function handlePreflight(context: RouterContext, app: string): Promise<Res
   }
 }
 
-async function handleCreateRelease(context: RouterContext, app: string): Promise<Response> {
+async function handleCreateRelease(
+  context: RouterContext,
+  app: string,
+  expectedCategory?: ReleaseCategory,
+): Promise<Response> {
   const db = getDb(context.env);
   if (!db)
     throw new RecordError("D1 binding DOWNLOAD_ANALYTICS is missing", {
@@ -320,6 +324,12 @@ async function handleCreateRelease(context: RouterContext, app: string): Promise
   }
   const version = validateVersion(body.version);
   const category = resolveCategory(body.category, "desktop");
+  if (expectedCategory !== undefined && category !== expectedCategory) {
+    throw new RecordError("release category is not allowed", {
+      status: 400,
+      code: "invalid_request",
+    });
+  }
   const channel = resolveChannel(body.channel);
   const assets = normalizeAssets(body.assets);
   await assertFreeLegacyCoordinate(legacySources(context), app, category, version);
@@ -359,6 +369,7 @@ async function handleCompleteRelease(
   context: RouterContext,
   app: string,
   releaseId: string,
+  expectedCategory?: ReleaseCategory,
 ): Promise<Response> {
   const db = getDb(context.env);
   if (!db)
@@ -376,8 +387,14 @@ async function handleCompleteRelease(
   const auth = await authenticatePublish(db, context.request, app, "publish", context.ctx);
   if (!auth.ok) return json({ error: auth.message, code: auth.code }, auth.status);
 
-  const release = await completeRelease(db, bucket, app, releaseId, (draft) =>
-    assertFreeLegacyCoordinate(legacySources(context), app, draft.category, draft.version),
+  const release = await completeRelease(
+    db,
+    bucket,
+    app,
+    releaseId,
+    (draft) =>
+      assertFreeLegacyCoordinate(legacySources(context), app, draft.category, draft.version),
+    expectedCategory,
   );
 
   // Public reads bypass the Cache API and consult D1 on each request.
@@ -642,7 +659,10 @@ async function handleAdmin(context: RouterContext, segments: string[]): Promise<
  * 必须排在其它路由族之前：`/api/publish/...` 里的 `publish` 会被 `/api/:app/...`
  * 当作应用名匹配，`/api/admin/...` 同理。
  */
-export async function handlePublishRoutes(context: RouterContext): Promise<Response | undefined> {
+export async function handlePublishRoutes(
+  context: RouterContext,
+  expectedCategory?: ReleaseCategory,
+): Promise<Response | undefined> {
   const { path, request } = context;
 
   if (path.startsWith("/api/admin/")) {
@@ -667,7 +687,7 @@ export async function handlePublishRoutes(context: RouterContext): Promise<Respo
       if (request.method !== "POST") {
         return json({ error: "method not allowed", code: "invalid_request" }, 405);
       }
-      return await handleCreateRelease(context, app);
+      return await handleCreateRelease(context, app, expectedCategory);
     }
 
     // POST /api/publish/:app/purge
@@ -699,7 +719,7 @@ export async function handlePublishRoutes(context: RouterContext): Promise<Respo
         if (request.method !== "POST") {
           return json({ error: "method not allowed", code: "invalid_request" }, 405);
         }
-        return await handleCompleteRelease(context, app, releaseId);
+        return await handleCompleteRelease(context, app, releaseId, expectedCategory);
       }
 
       if (request.method === "DELETE") {
