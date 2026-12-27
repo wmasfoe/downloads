@@ -7,7 +7,6 @@ import {
   type ReleaseAssetInfo,
   type ReleaseCategory,
   type ReleaseInfo,
-  type ReleaseRecord,
   type ReleasesManifest,
 } from "@jiaqili/downloads-contract";
 import { fetchAllGitHubReleases } from "../distribution/github-releases.ts";
@@ -19,7 +18,7 @@ import {
   summarizeReleases,
   toReleaseInfo,
 } from "../records/manifest.ts";
-import { listAppReleases } from "../records/releases.ts";
+import { listAppReleases, type CatalogRecord } from "../records/releases.ts";
 import { rewriteDistributionUrl } from "../router/purge.ts";
 import { formatBytes } from "../shared/format-bytes.ts";
 import type { Env } from "../types.ts";
@@ -105,6 +104,11 @@ export async function loadLegacyReleases(
   env: Env,
   origin: string,
   versionManifest: AppVersionManifest | undefined,
+  options: {
+    includeGitHub?: boolean;
+    includeUnlistedMobileObjects?: boolean;
+    drafts?: Set<string>;
+  } = {},
 ): Promise<ReleaseInfo[]> {
   const releases = new Map<string, ReleaseInfo>();
   const stored = await readStoredJson<ReleasesManifest>(env, `${LEGACY_APP_ID}/releases.json`);
@@ -135,7 +139,7 @@ export async function loadLegacyReleases(
   if (stored && (!stored.app || stored.app === LEGACY_APP_ID) && Array.isArray(stored.releases)) {
     for (const release of stored.releases) add(release);
   }
-  if (!releases.size) {
+  if (!releases.size && options.includeGitHub !== false) {
     const upstream = await fetchAllGitHubReleases(githubRepo, env);
     for (const raw of upstream) {
       const category = categoryFromTag(raw.tag_name);
@@ -193,7 +197,7 @@ export async function loadLegacyReleases(
   }
 
   const bucket = env.RELEASE_BUCKET;
-  if (typeof bucket?.list === "function") {
+  if (options.includeUnlistedMobileObjects !== false && typeof bucket?.list === "function") {
     for (const category of ["android", "ios"] as const) {
       const prefix = `${LEGACY_APP_ID}/${category}/`;
       let cursor: string | undefined;
@@ -201,10 +205,12 @@ export async function loadLegacyReleases(
         const page = await bucket.list({ prefix, cursor });
         for (const object of page.objects) {
           const [version, fileName, extra] = object.key.slice(prefix.length).split("/");
+          const normalized = legacyVersion(version);
           if (
             !object.key.startsWith(prefix) ||
             extra !== undefined ||
-            !legacyVersion(version) ||
+            !normalized ||
+            options.drafts?.has(releaseKey(category, normalized)) ||
             !fileName ||
             fileName.includes("unaligned") ||
             classifyAssetFile(fileName).platform !== category
@@ -229,9 +235,9 @@ export async function loadLegacyReleases(
   return [...releases.values()];
 }
 
-async function readCatalogRecords(app: string, env: Env): Promise<ReleaseRecord[]> {
+async function readCatalogRecords(app: string, env: Env): Promise<CatalogRecord[]> {
   const db = getDb(env);
-  return db ? listAppReleases(db, app) : [];
+  return db ? listAppReleases(db, app, env.RELEASE_BUCKET) : [];
 }
 
 async function buildCatalog(
@@ -239,17 +245,20 @@ async function buildCatalog(
   githubRepo: string,
   env: Env,
   origin: string,
-  records: ReleaseRecord[],
+  records: CatalogRecord[],
   legacy: AppVersionManifest | undefined,
 ) {
   const claimed = new Map<string, (typeof records)[number]>();
+  const hardClaims = new Set<string>();
   for (const record of records) {
     const key = releaseKey(record.category, record.version);
     if (!claimed.has(key) || record.channel === "stable") claimed.set(key, record);
+    if (record.status !== "draft") hardClaims.add(key);
   }
   const releases = new Map<string, ReleaseInfo>();
   for (const [key, record] of claimed) {
-    if (record.status === "published") releases.set(key, toReleaseInfo(record, origin));
+    if (record.status === "published" && !record.unavailable)
+      releases.set(key, toReleaseInfo(record, origin));
   }
   const authoritative = new Set(
     records
@@ -260,9 +269,10 @@ async function buildCatalog(
       .map((record) => record.category),
   );
   if (app === LEGACY_APP_ID) {
-    for (const release of await loadLegacyReleases(githubRepo, env, origin, legacy)) {
+    const drafts = new Set([...claimed.keys()].filter((key) => !hardClaims.has(key)));
+    for (const release of await loadLegacyReleases(githubRepo, env, origin, legacy, { drafts })) {
       const key = releaseKey(release.category, release.version);
-      if (!claimed.has(key)) releases.set(key, release);
+      if (!hardClaims.has(key)) releases.set(key, release);
     }
   }
   const activeRecords = [...claimed.values()];
@@ -278,7 +288,7 @@ async function buildCatalog(
       const version = metadata && legacyVersion(metadata.version);
       return [
         category,
-        version && !claimed.has(releaseKey(category, version)) && isStableVersion(version)
+        version && !hardClaims.has(releaseKey(category, version)) && isStableVersion(version)
           ? version
           : undefined,
       ];
@@ -291,12 +301,12 @@ async function buildCatalog(
     return (
       isLegacyLatestEligible(release) &&
       (!preferred || preferred === release.version) &&
-      !claimed.has(releaseKey(category, release.version))
+      !hardClaims.has(releaseKey(category, release.version))
     );
   });
   for (const category of RELEASE_CATEGORIES) {
     const summary = manifest.latestReleases?.[category];
-    if (!summary || claimed.has(releaseKey(category, summary.version))) continue;
+    if (!summary || hardClaims.has(releaseKey(category, summary.version))) continue;
     summary.downloadUrl =
       category === "desktop"
         ? `${origin}/${app}/${encodeURIComponent(summary.version)}/`

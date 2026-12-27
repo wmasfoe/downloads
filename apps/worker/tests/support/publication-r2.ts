@@ -62,10 +62,27 @@ export function createPublicationR2() {
           ? new Uint8Array(await new Response(body).arrayBuffer())
           : body;
       await write(key, bytes);
-      return { size: bucket.objects.get(key)!.size } as R2Object;
+      return bucket.objects.get(key)! as unknown as R2Object;
     },
     async delete(keys: string[] | string) {
       for (const key of Array.isArray(keys) ? keys : [keys]) bucket.objects.delete(key);
+    },
+    async list({ prefix = "", limit = 1000, cursor, delimiter }: R2ListOptions) {
+      const offset = Number(cursor ?? 0);
+      const names = new Set<string>();
+      for (const key of bucket.objects.keys()) {
+        if (!key.startsWith(prefix)) continue;
+        const index = delimiter ? key.indexOf(delimiter, prefix.length) : -1;
+        names.add(index === -1 ? key : key.slice(0, index + delimiter!.length));
+      }
+      const objects = [];
+      const delimitedPrefixes = [];
+      for (const key of [...names].toSorted().slice(offset, offset + limit)) {
+        if (delimiter && key.endsWith(delimiter)) delimitedPrefixes.push(key);
+        else objects.push({ ...bucket.objects.get(key)!, uploaded: new Date(0) });
+      }
+      const next = offset + limit;
+      return { objects, delimitedPrefixes, truncated: next < names.size, cursor: String(next) };
     },
   });
 }

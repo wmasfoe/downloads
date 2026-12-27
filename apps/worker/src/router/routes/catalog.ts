@@ -16,6 +16,7 @@ import {
 } from "../../portal.ts";
 import { getDb, LEGACY_APP_ID } from "../../records/apps.ts";
 import { lookupVersionAsset } from "../../records/releases.ts";
+import { legacyFileEvidence } from "../../releases/legacy-evidence.ts";
 import {
   buildReleasesManifest,
   legacyVersion,
@@ -115,12 +116,15 @@ async function serveVersionAsset(
   }
 
   const db = getDb(env);
-  const record = db ? await lookupVersionAsset(db, app, category, version, fileName) : undefined;
+  const record = db
+    ? await lookupVersionAsset(db, app, category, version, fileName, env.RELEASE_BUCKET)
+    : undefined;
   if (record?.kind === "found") {
     const { asset } = record;
     const response = await serveR2BucketObject(env.RELEASE_BUCKET, asset.objectKey, request, {
       contentType: asset.contentType,
       customFileName: asset.fileName,
+      objectVersion: record.objectVersion,
     });
     if (!response) return readError("Release asset not found");
     if (response.ok) trackDownload(app, version, fileName);
@@ -128,16 +132,29 @@ async function serveVersionAsset(
   }
   if (record?.kind === "blocked" || app !== LEGACY_APP_ID || !fileName.includes("."))
     return readError("Release asset not found");
+  const evidence =
+    record?.kind === "draft"
+      ? await legacyFileEvidence(
+          { env, githubRepo, origin: url.origin },
+          category,
+          version,
+          fileName,
+        )
+      : ({ kind: "r2", size: undefined } as const);
+  if (!evidence) return readError("Release asset not found");
 
   // Historic R2 packages predate the manifests. Their exact key is enough once D1 has
   // confirmed this Inkpoint release coordinate has never been claimed.
   const keys = [`${app}/${category}/${version}/${fileName}`];
   if (decodedVersion !== version) keys.push(`${app}/${category}/${decodedVersion}/${fileName}`);
   if (category === "desktop") keys.push(`${app}/${version}/${fileName}`);
-  const hit = await serveFirstR2BucketObject(env.RELEASE_BUCKET, keys, request, {
-    customFileName: fileName,
-    contentType: getMimeType(fileName),
-  });
+  const hit =
+    evidence.kind === "r2" &&
+    (await serveFirstR2BucketObject(env.RELEASE_BUCKET, keys, request, {
+      customFileName: fileName,
+      contentType: getMimeType(fileName),
+      objectSize: evidence.size,
+    }));
   if (hit) {
     if (hit.response.ok) trackDownload(app, version, fileName);
     return hit.response;

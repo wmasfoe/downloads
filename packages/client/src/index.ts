@@ -19,6 +19,7 @@ import {
 } from "@jiaqili/downloads-contract";
 import { DownloadCenterError, defaultRetryDelay, requestJson } from "./http.ts";
 import { planPublish } from "./plan.ts";
+import { redactPublishText } from "./redact.ts";
 import {
   createDownloadCenterReader,
   type DownloadCenterReader,
@@ -27,6 +28,7 @@ import {
 import { sha256File, uploadFile } from "./upload.ts";
 
 export { DownloadCenterError } from "./http.ts";
+export { defineConfig, type DownloadsConfig } from "./config.ts";
 export { sha256File } from "./upload.ts";
 
 // 契约类型从 SDK 再导出一次是刻意的：调用方只想 `npm i @jiaqili/downloads`，
@@ -209,10 +211,7 @@ function redactPublishError(
   if (!(error instanceof DownloadCenterError)) {
     return new DownloadCenterError(`${method} ${path} request failed`);
   }
-  const redact = (value: string) =>
-    value
-      .replaceAll(token, "[redacted]")
-      .replace(/(X-Amz-(?:Credential|Security-Token|Signature)=)[^&\s"'<>]+/gi, "$1[redacted]");
+  const redact = (value: string) => redactPublishText(value, token);
   const body =
     error.body === undefined
       ? undefined

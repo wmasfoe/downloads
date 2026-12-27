@@ -23,8 +23,8 @@ action.yml              The composite action itself
 ```
 
 `packages/contract` is the single source of truth for the HTTP contract. The Worker and the SDK both
-depend on it. `@jiaqili/downloads` and `@jiaqili/downloads-contract` both live in this monorepo and
-are currently unpublished on npm.
+depend on it. `@jiaqili/downloads` and `@jiaqili/downloads-contract` are versioned together in this
+monorepo.
 
 ## Publishing a release
 
@@ -39,9 +39,10 @@ The flow is **register → upload directly to R2 → complete**:
 ### From GitHub Actions
 
 Use an explicit `url` when targeting the new domain and point it directly at the Worker serving the
-publish API. The Action default is still `https://download.jiaqi.im`. The sample uses the existing
-`@v1` tag with explicit categories and literal paths. For the updated batch inference and glob
-handling described below, pin a verified commit containing the updated Action.
+publish API. The Action defaults to `https://download.jiaqi.im`. The sample uses the existing `@v1`
+tag with explicit categories and literal paths. Pin a verified commit of the updated Action to use
+`config` and the shared file selection. See the [SDK publishing guide](docs/sdk-publishing.md) for
+trusted CI setup, Node requirements and the `files` input.
 
 ```yaml
 - name: Publish to the download center
@@ -70,7 +71,7 @@ handling described below, pin a verified commit containing the updated Action.
     tag: ${{ github.ref_name }}
 ```
 
-`files` takes one literal path or Bash glob per line. Leave out shell quotes in the input. For
+The updated Action accepts one literal path or glob per line in `files`. Leave out shell quotes in the input. For
 example, `release artifacts/*.apk` matches APKs in the directory named `release artifacts`. Each
 pattern must match at least one file. Platform and architecture are inferred from the final file
 name by the contract rules, including `aarch64` as ARM64.
@@ -86,7 +87,9 @@ Stage and sign the files in your own build workflow. The example covers a Tauri 
 ARM64, Windows x64 and Linux x64 (AppImage and deb). In `updater.json`, set the release version and
 give each supported Tauri platform entry a versioned URL and the complete contents of its paired
 `.sig` file. For the four targets above, pair these exact payload filenames with their adjacent
-signatures. Use the platform keys configured in your updater.
+signatures. Use the platform keys configured in your updater. The optional
+[`createTauriManifest` helper](docs/sdk-publishing.md#tauri-updater-manifest) assembles that JSON
+from upstream artifacts and signature contents.
 
 | Target           | Payload                       | Signature                         |
 | :--------------- | :---------------------------- | :-------------------------------- |
@@ -137,6 +140,10 @@ should read `result.status` where they previously read `result.release.status`.
 
 Keep the publish token in a CI secret or the environment of a trusted Node process. Browser and
 desktop/mobile application bundles should use public reads and signed downloads.
+On the least-privilege Worker, `publish` authorizes draft registration and completion. Private
+draft inspection, yanking and purge require explicit `read`, `yank` and `purge` scopes, respectively.
+The older Worker treated `publish` as a grant for those operations as well. The public manifests
+remain anonymous.
 
 ### From the installed CLI
 
@@ -149,6 +156,10 @@ desktop/mobile application bundles should use public reads and signed downloads.
 The shell expands the glob. The CLI also accepts repeated `--file` and its alias `--file-path` for
 individual paths. The preview validates the same local files and category used for publication.
 Remove `--dry-run` to publish with the `DOWNLOAD_CENTER_TOKEN` environment variable.
+
+To put the app and file lists in source control, add a trusted
+[`downloads.config.ts`](docs/sdk-publishing.md#repository-config) and set `DOWNLOAD_CENTER_URL`
+in the job environment. A release then needs only `downloads-publish --version 0.31.0 --category android`.
 
 ### From a website
 
@@ -189,7 +200,7 @@ curl -fsS -X POST "$CENTER/api/admin/apps" \
 curl -fsS -X POST "$CENTER/api/admin/apps/otherapp/tokens" \
   -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"name":"release-workflow"}'
+  -d '{"name":"release-workflow","scopes":"publish"}'
 ```
 
 Then add the Action step to that repository's release workflow and verify the app's release
@@ -298,9 +309,10 @@ to plan the production domain cutover, backups and rollback.
 ## Releasing the action
 
 `uses: wmasfoe/downloads@v1` continues to resolve to the existing tagged release after a merge.
-To use the updated Action before a separate tagged release, pin the full SHA of a verified commit
-that contains it. Before switching a production caller, verify the target Worker API and that its
-`DOWNLOAD_CENTER_TOKEN` can publish for the intended app.
+The v2-ready Action runs the checked-in bundle in `action/publish.mjs`. To use it before a separate
+tagged release, pin the full SHA of a verified commit that contains it. Run `pnpm build:action` to
+rebuild the bundle. Before switching a production caller, verify the target Worker API and the
+app's `publish` grant.
 
 ## SDK npm release
 

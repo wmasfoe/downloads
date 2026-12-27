@@ -12,6 +12,7 @@
 export interface FakeR2Object {
   key: string;
   bytes: Uint8Array;
+  version: string;
   size: number;
   httpEtag: string;
   checksums?: { sha256: ArrayBuffer };
@@ -75,6 +76,7 @@ function toObjectBody(object: FakeR2Object): FakeR2ObjectBody {
 
 export function createFakeR2(): FakeR2 & R2Bucket {
   const objects = new Map<string, FakeR2Object>();
+  let uploaded = 0;
 
   const r2: FakeR2 = {
     objects,
@@ -83,6 +85,7 @@ export function createFakeR2(): FakeR2 & R2Bucket {
       objects.set(key, {
         key,
         bytes,
+        version: String(++uploaded),
         size: bytes.byteLength,
         httpEtag: `"${bytes.byteLength.toString(16)}"`,
       });

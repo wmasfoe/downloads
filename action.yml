@@ -8,17 +8,21 @@ branding:
 
 inputs:
   app:
-    description: Application id registered in the download center, e.g. inkpoint.
-    required: true
+    description: Application id registered in the download center. Overrides the config app.
+    required: false
   version:
     description: Version being published, e.g. 0.21.2 (must be semver).
     required: true
   files:
     description: |
-      Files to publish, one per line. Shell globs are expanded, e.g.
+      Files to publish, one literal path or glob per line, relative to the working directory, e.g.
         dist-desktop/*.dmg
         dist-desktop/*.exe
-    required: true
+      Supplying files replaces the config file list.
+    required: false
+  config:
+    description: Path to a trusted config module. Defaults to downloads.config.ts if app or files are absent.
+    required: false
   token:
     description: Publish token (dct_...). Store it as a repository secret.
     required: true
@@ -27,7 +31,7 @@ inputs:
     required: false
     default: https://download.jiaqi.im
   category:
-    description: One category per release (desktop, android, ios). Omit to infer from the batch.
+    description: One category per release (desktop, android, ios). Required with config files.
     required: false
     default: ""
   channel:
@@ -74,6 +78,7 @@ runs:
         INPUT_APP: ${{ inputs.app }}
         INPUT_VERSION: ${{ inputs.version }}
         INPUT_FILES: ${{ inputs.files }}
+        INPUT_CONFIG: ${{ inputs.config }}
         INPUT_CATEGORY: ${{ inputs.category }}
         INPUT_CHANNEL: ${{ inputs.channel }}
         INPUT_NOTES: ${{ inputs.notes }}
@@ -83,47 +88,4 @@ runs:
         INPUT_CONCURRENCY: ${{ inputs.concurrency }}
       run: |
         set -euo pipefail
-        # Expand patterns without word splitting, including patterns with spaces.
-        IFS=
-        shopt -s nullglob
-
-        args=(--app "$INPUT_APP" --version "$INPUT_VERSION" --concurrency "$INPUT_CONCURRENCY")
-        file_count=0
-
-        # `files` 支持「一行一个」，每行既可以是字面路径，也可以是 glob。
-        # 逐行展开而不是整段 unquoted 拆分：路径里出现空格时不会被切碎。
-        while IFS= read -r line; do
-          line="${line%$'\r'}"
-          [ -z "$line" ] && continue
-          if [ -e "$line" ]; then
-            args+=(--file "$line")
-            file_count=$((file_count + 1))
-            continue
-          fi
-          matches=()
-          # shellcheck disable=SC2206 # 这里就是要 glob 展开
-          matches=( $line )
-          if [ ${#matches[@]} -eq 0 ]; then
-            echo "::error::no files matched '$line'"
-            exit 1
-          fi
-          for match in "${matches[@]}"; do
-            args+=(--file "$match")
-            file_count=$((file_count + 1))
-          done
-        done <<< "$INPUT_FILES"
-
-        if [ "$file_count" -eq 0 ]; then
-          echo "::error::no files to publish (check the 'files' input)"
-          exit 1
-        fi
-
-        # 注意：不能用 `[ -n x ] && args+=...`，set -e 下假值会让整个脚本以 1 退出。
-        if [ -n "$INPUT_CATEGORY" ]; then args+=(--category "$INPUT_CATEGORY"); fi
-        if [ -n "$INPUT_CHANNEL" ]; then args+=(--channel "$INPUT_CHANNEL"); fi
-        if [ -n "$INPUT_NOTES" ]; then args+=(--notes "$INPUT_NOTES"); fi
-        if [ -n "$INPUT_NOTES_FILE" ]; then args+=(--notes-file "$INPUT_NOTES_FILE"); fi
-        if [ -n "$INPUT_RELEASE_NOTES_URL" ]; then args+=(--release-notes-url "$INPUT_RELEASE_NOTES_URL"); fi
-        if [ -n "$INPUT_TAG" ]; then args+=(--tag "$INPUT_TAG"); fi
-
-        node "$GITHUB_ACTION_PATH/action/publish.mjs" "${args[@]}"
+        node "$GITHUB_ACTION_PATH/action/publish.mjs"

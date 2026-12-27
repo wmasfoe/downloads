@@ -160,10 +160,10 @@ describe("record-driven manifest ignores stale fallback data", () => {
   it("end to end: draft → upload → publish → latest resolves the new object", async () => {
     const db = createTestD1();
     const bucket = createPublicationR2();
-    seedApp(db);
+    seedApp(db, "sampleapp");
 
     const { release: draft } = await upsertDraft(db, {
-      app: "inkpoint",
+      app: "sampleapp",
       version: "0.21.2",
       category: "desktop",
       channel: "stable",
@@ -179,15 +179,15 @@ describe("record-driven manifest ignores stale fallback data", () => {
     });
 
     await bucket.put(draft.assets[0].objectKey, "binary");
-    const published = await completeRelease(db, bucket, "inkpoint", draft.id);
+    const published = await completeRelease(db, bucket, "sampleapp", draft.id);
 
-    const records = await listPublishedReleases(db, "inkpoint");
+    const records = await listPublishedReleases(db, "sampleapp");
     expect(findLatestAsset(records, "macos")).toMatchObject({
       version: "0.21.2",
       objectKey: published.assets[0].objectKey,
     });
 
-    const manifest = await buildVersionManifestFromRecords("inkpoint", records, "https://dl.test");
+    const manifest = await buildVersionManifestFromRecords("sampleapp", records, "https://dl.test");
     expect(manifest?.desktop?.assets.macos_arm64?.sha256).toBe(published.assets[0].sha256);
     expect(manifest?.desktop?.assets.macos_arm64?.sizeBytes).toBe(6);
   });

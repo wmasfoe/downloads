@@ -13,8 +13,8 @@ import type { Env } from "../types.ts";
 import type { TokenRow } from "./db.ts";
 import { newId, RecordError } from "./db.ts";
 
-type Scope = "publish" | "read" | "purge";
-const VALID_SCOPES = new Set<string>(["publish", "read", "purge"]);
+type Scope = "publish" | "read" | "purge" | "yank";
+const VALID_SCOPES = new Set<string>(["publish", "read", "purge", "yank"]);
 
 function parseScopes(scopes: string): Set<string> {
   return new Set(
@@ -72,7 +72,7 @@ export async function mintToken(
     scopes.size === 0 ||
     [...scopes].some((scope) => !VALID_SCOPES.has(scope))
   ) {
-    throw new RecordError("scopes must contain publish, read, or purge", {
+    throw new RecordError("scopes must contain publish, read, purge, or yank", {
       status: 400,
       code: "invalid_request",
     });
@@ -138,7 +138,7 @@ function toTokenRecord(row: TokenRow): TokenRecord {
   };
 }
 
-function bearerToken(request: Request): string | null {
+export function bearerToken(request: Request): string | null {
   const header = request.headers.get("Authorization");
   if (!header) return null;
   const match = /^Bearer\s+(.+)$/i.exec(header.trim());
@@ -185,8 +185,7 @@ export async function authenticatePublish(
   }
 
   const scopes = parseScopes(row.scopes);
-  // The original publish token grants all v1 app operations, including inspect and purge.
-  if (!scopes.has("publish") && !scopes.has(scope)) {
+  if (!scopes.has(scope)) {
     return { ok: false, status: 403, code: "forbidden", message: `token requires ${scope} scope` };
   }
 
@@ -206,13 +205,17 @@ export async function authenticatePublish(
 
 /** 管理端令牌校验：长度不等时直接失败，等长时逐字节累积差异（避免提前返回的时序泄漏）。 */
 export function authenticateAdmin(env: Env, request: Request): boolean {
-  if (!env.ADMIN_TOKEN) return false;
-  const provided = bearerToken(request) ?? request.headers.get("X-Admin-Token");
-  if (!provided) return false;
+  return matchesSecret(
+    bearerToken(request) ?? request.headers.get("X-Admin-Token"),
+    env.ADMIN_TOKEN,
+  );
+}
 
+export function matchesSecret(provided: string | null, secret?: string): boolean {
+  if (!provided || !secret) return false;
   const encoder = new TextEncoder();
   const a = encoder.encode(provided);
-  const b = encoder.encode(env.ADMIN_TOKEN);
+  const b = encoder.encode(secret);
   if (a.length !== b.length) return false;
 
   let diff = 0;

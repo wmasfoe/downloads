@@ -69,6 +69,8 @@ export interface R2DownloadOptions {
   readonly customFileName?: string;
   readonly contentType?: string;
   readonly isImmutable?: boolean;
+  readonly objectVersion?: string;
+  readonly objectSize?: number;
 }
 
 /** 解析后的单段 Range 请求（均为闭区间字节偏移）。 */
@@ -194,21 +196,34 @@ export async function serveR2BucketObject(
   if (!bucket) {
     return null;
   }
-  const { customFileName, contentType = "application/octet-stream", isImmutable = true } = options;
+  const {
+    customFileName,
+    contentType = "application/octet-stream",
+    isImmutable = true,
+    objectVersion,
+    objectSize,
+  } = options;
   const rangeHeader = request.method === "GET" ? request.headers.get("Range") : null;
+  const matchesObject = (object: R2Object): boolean =>
+    (!objectVersion || object.version === objectVersion) &&
+    (objectSize === undefined || object.size === objectSize);
   if (!rangeHeader) {
     const object = await bucket.get(key);
-    return object ? serveR2Object(object, customFileName, contentType, isImmutable) : null;
+    return object && matchesObject(object)
+      ? serveR2Object(object, customFileName, contentType, isImmutable)
+      : null;
   }
 
   const head = await bucket.head(key);
-  if (!head) {
+  if (!head || !matchesObject(head)) {
     return null;
   }
   const parsed = parseRangeHeader(rangeHeader.trim(), head.size);
   if (!parsed) {
     const object = await bucket.get(key);
-    return object ? serveR2Object(object, customFileName, contentType, isImmutable) : null;
+    return object && matchesObject(object)
+      ? serveR2Object(object, customFileName, contentType, isImmutable)
+      : null;
   }
   if ("unsatisfiable" in parsed) {
     return new Response("Range Not Satisfiable", {
@@ -224,7 +239,7 @@ export async function serveR2BucketObject(
   const ranged = await bucket.get(key, {
     range: { offset: parsed.offset, length: parsed.length },
   });
-  if (!ranged) {
+  if (!ranged || !matchesObject(ranged)) {
     return null;
   }
   const end = parsed.offset + parsed.length - 1;

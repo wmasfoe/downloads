@@ -1,6 +1,6 @@
 /**
  * @file build-action.mjs
- * @description 把 CLI 打成单文件 `action/publish.mjs`，供 composite action 直接执行。
+ * @description 把 Action 入口和 CLI 共用的发布命令打成单文件 `action/publish.mjs`。
  *
  * 为什么打包而不是让 action 现装依赖：action 在别人的 CI 里跑，`pnpm install`
  * 会引入分钟级的额外耗时和网络失败面；单文件产物既快又锁定了实际执行的代码。
@@ -12,12 +12,11 @@ import { build } from "esbuild";
 const OUT_FILE = "action/publish.mjs";
 
 await build({
-  entryPoints: ["packages/client/src/cli.ts"],
+  entryPoints: ["action/run.ts"],
   outfile: OUT_FILE,
   bundle: true,
   platform: "node",
-  // GitHub 托管 runner 默认 Node 20，产物必须能在那上面跑。
-  target: "node20",
+  target: "node22.18",
   format: "esm",
   legalComments: "none",
   alias: {

@@ -29,6 +29,10 @@
     "./read": {
       "types": "./dist/read.d.ts",
       "import": "./dist/read.js"
+    },
+    "./tauri": {
+      "types": "./dist/tauri.d.ts",
+      "import": "./dist/tauri.js"
     }
   },
   "scripts": {
