@@ -2,6 +2,8 @@
 
 ## 新 Worker 部署与域名切换
 
+以下域名切换步骤记录历史迁移顺序。当前 `downloads.jiaqi.im` 和 `download.jiaqi.im` 均为生产 `downloads` 的 Custom Domain。若将来需要分流或回切任一域名，先暂停 [桌面机器发布](desktop-publish-service.md)，重新核对两个公开数据源与预检结果后再恢复发布。
+
 1. 生产交接前核对 Cloudflare 账户、`inkpoint-distribution` 正在服务的 Worker 版本、域名绑定、`inkpoint-releases` 桶和 `inkpoint-download-analytics` 库。记录可回滚的 Worker 版本，确认 D1、R2 快照可恢复，并约定切换和回滚窗口。本次本地验收基线为 downloads `6564210` 和 md-editor `28136e3`。历史 Actions 存在凭证缺失时跳过部署的成功运行，生产部署版本须由运维在 Cloudflare 核实。[历史部署运行](https://github.com/wmasfoe/downloads/actions/runs/46607282966)
 2. 按 [Worker 双环境部署](worker-deployment.md) 启用 staging 和 production。合并到 `main` 部署测试 Worker `downloads-staging`。只有推送严格的 `worker-vX.Y.Z` 新标签，且标签提交已经在 `main` 上，才可申请生产部署。完成资源、备份和旧版 D1 兼容性核对后审批。工作流先迁移共享 D1，再部署新 Worker `downloads`。确认它绑定步骤 1 的资源，并保持无自定义域、无公开 `workers.dev` 或版本 URL。旧 Worker 和旧域继续直接服务。
 3. 域名和发布端切换单独安排维护窗口。切换前暂停发版和旧发布端，确认候选 Worker 的历史兼容性。先验证 `downloads.jiaqi.im` 的 TLS、路由和相同后端，旧客户端和脚本继续在 `https://download.jiaqi.im` 直接响应。完成新域服务和旧域同源兼容交接后，SDK 生产写入才切到 `https://downloads.jiaqi.im` 的 `inkpoint`。切换前发布管道默认为 legacy。按 [发布权限与版本预检](worker-publish-permissions.md) 验证并轮换凭证。

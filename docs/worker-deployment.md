@@ -1,11 +1,11 @@
 # Worker 双环境部署
 
-| GitHub Environment | 触发条件                        | Worker              | D1                            | R2                           | 入口                                     |
-| ------------------ | ------------------------------- | ------------------- | ----------------------------- | ---------------------------- | ---------------------------------------- |
-| `staging`          | 推送到 `main`                   | `downloads-staging` | `downloads-staging`           | `downloads-staging-releases` | `downloads-staging.lijq1103.workers.dev` |
-| `production`       | 新建 `worker-vX.Y.Z` 标签的推送 | `downloads`         | `inkpoint-download-analytics` | `inkpoint-releases`          | 路由、`workers.dev` 和版本 URL 均不启用  |
+| GitHub Environment | 触发条件                        | Worker              | D1                            | R2                           | 入口                                      |
+| ------------------ | ------------------------------- | ------------------- | ----------------------------- | ---------------------------- | ----------------------------------------- |
+| `staging`          | 推送到 `main`                   | `downloads-staging` | `downloads-staging`           | `downloads-staging-releases` | `downloads-staging.lijq1103.workers.dev`  |
+| `production`       | 新建 `worker-vX.Y.Z` 标签的推送 | `downloads`         | `inkpoint-download-analytics` | `inkpoint-releases`          | `downloads.jiaqi.im`、`download.jiaqi.im` |
 
-生产配置保留 `download.jiaqi.im` 作为应用变量 `PUBLIC_DOMAIN` 的值。域名绑定仍由线上历史 Worker `inkpoint-distribution` 服务。发布新的 `downloads` Worker 和域名迁移是两个操作，后者按 [Inkpoint 迁移手册](inkpoint-distribution-migration.md) 执行。
+生产的两个 Custom Domain 当前均绑定到同一个 `downloads` Worker。域名在 Cloudflare 单独管理，仓库生成的生产配置保留 `download.jiaqi.im` 作为 `PUBLIC_DOMAIN`，并关闭 `workers.dev` 和版本 URL。部署前在 Cloudflare 核对双域绑定及覆盖路由。独立的 [Inkpoint 桌面机器发布入口](desktop-publish-service.md) 依赖这两个域名继续使用同一生产 Worker。
 
 ## 在 GitHub 启用
 

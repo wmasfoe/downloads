@@ -1,0 +1,18 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "downloads-publish",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-04",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {
+    "enabled": false,
+  },
+  "services": [
+    {
+      "binding": "DOWNLOADS",
+      "service": "downloads",
+      "entrypoint": "DesktopPublish",
+    },
+  ],
+}

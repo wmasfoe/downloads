@@ -51,6 +51,13 @@ jobs:
       - name: Dry-run production Worker configuration
         run: pnpm --filter @inkpoint/downloads-worker run deploy production --dry-run
 
+      - name: Verify independent desktop publishing Worker
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          pnpm --filter @inkpoint/downloads-publish-worker exec wrangler types --check --include-runtime false
+          pnpm --filter @inkpoint/downloads-publish-worker exec wrangler deploy --dry-run --outdir "$RUNNER_TEMP/downloads-publish"
+
       - run: pnpm lint
 
       # action 执行的是提交进仓库的单文件产物，必须保证它与源码同步。
