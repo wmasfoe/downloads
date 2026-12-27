@@ -14,7 +14,9 @@
     "build:packages": "pnpm --filter \"./packages/**\" --sort build",
     "build:action": "node scripts/build-action.mjs",
     "typecheck": "pnpm build:packages && pnpm -r --sort typecheck",
-    "test": "pnpm build:packages && pnpm -r --sort test",
+    "test": "pnpm build:packages && pnpm -r --sort test && pnpm test:sdk-release",
+    "test:sdk-release": "node --test scripts/sdk-release.test.mjs",
+    "version:sdk": "changeset version && pnpm install --lockfile-only --no-frozen-lockfile --ignore-scripts",
     "lint": "oxlint --deny-warnings . && prettier --check .",
     "lint:fix": "oxlint --fix . && prettier --write .",
     "dev:worker": "pnpm --filter @inkpoint/downloads-worker dev",
@@ -22,6 +24,7 @@
     "db:migrate": "pnpm --filter @inkpoint/downloads-worker db:migrate"
   },
   "devDependencies": {
+    "@changesets/cli": "3.2.0",
     "esbuild": "^0.28.2",
     "oxlint": "^1.73.0",
     "prettier": "^3.9.4",
