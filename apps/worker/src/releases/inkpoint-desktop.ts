@@ -53,6 +53,9 @@ export function inkpointDesktopFile(value: unknown, version: string): string | u
 }
 
 function targetMatches(key: string, file: string): boolean {
+  // Inkpoint's ARM64 app updater historically used this exact name without an architecture suffix.
+  if (file === "Inkpoint.app.tar.gz" && (key === "darwin-aarch64" || key === "darwin-aarch64-app"))
+    return true;
   const match = /^(darwin|windows|linux)-(aarch64|x86_64)(?:-(app|nsis|msi|appimage|deb))?$/.exec(
     key,
   );

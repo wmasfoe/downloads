@@ -23,6 +23,7 @@ const LEGACY = "9.0.0";
 const CURRENT = "10.0.0";
 const DMG = "Inkpoint_aarch64.dmg";
 const MAC = "Inkpoint_aarch64.app.tar.gz";
+const HISTORICAL_MAC = "Inkpoint.app.tar.gz";
 const WINDOWS = "Inkpoint_x64-setup.exe";
 const APPIMAGE_X64 = "Inkpoint_amd64.AppImage";
 const APPIMAGE_ARM = "Inkpoint_aarch64.AppImage";
@@ -76,11 +77,11 @@ function assetUrl(version: string, file: string, origin = OLD) {
   return origin + routes.asset(APP, "desktop", version, file);
 }
 
-function suite(version = CURRENT) {
+function suite(version = CURRENT, mac = MAC) {
   const files = new Map<string, string>();
   const platforms: Record<string, { url: string; signature: string }> = {};
   for (const [file, keys] of [
-    [MAC, ["darwin-aarch64", "darwin-aarch64-app"]],
+    [mac, ["darwin-aarch64", "darwin-aarch64-app"]],
     [WINDOWS, ["windows-x86_64", "windows-x86_64-nsis"]],
     [APPIMAGE_X64, ["linux-x86_64", "linux-x86_64-appimage"]],
     [APPIMAGE_ARM, ["linux-aarch64", "linux-aarch64-appimage"]],
@@ -187,7 +188,7 @@ async function seedLegacy(f: ReturnType<typeof setup>, version = LEGACY) {
   }
 }
 
-async function checkPointers(f: ReturnType<typeof setup>, version: string) {
+async function checkPointers(f: ReturnType<typeof setup>, version: string, mac = MAC) {
   for (const origin of [OLD, NEW]) {
     const latest = await f.call(`/${APP}/desktop/macos/latest`, undefined, origin);
     expect(await latest.text()).toBe(version);
@@ -195,10 +196,13 @@ async function checkPointers(f: ReturnType<typeof setup>, version: string) {
       await f.call(`/${APP}/desktop/updater.json`, undefined, origin)
     ).json<{
       version: string;
-      platforms: Record<string, { url: string }>;
+      platforms: Record<string, { url: string; signature: string }>;
     }>();
     expect(updater.version).toBe(version);
-    expect(updater.platforms["darwin-aarch64"].url).toBe(assetUrl(version, MAC, origin));
+    for (const key of ["darwin-aarch64", "darwin-aarch64-app"]) {
+      expect(updater.platforms[key].url).toBe(assetUrl(version, mac, origin));
+      expect(updater.platforms[key].signature).toBe(`test-signature-${mac}`);
+    }
     for (const file of ["install.sh", "install.ps1"]) {
       expect(await (await f.call(`/${APP}/desktop/${file}`, undefined, origin)).text()).toContain(
         `'${version}'`,
@@ -215,6 +219,19 @@ async function checkPointers(f: ReturnType<typeof setup>, version: string) {
     expect(
       await (await f.call(routes.asset(APP, "desktop", version, DMG), undefined, origin)).text(),
     ).toBe(version);
+  }
+}
+
+async function checkHistoricalMac(f: ReturnType<typeof setup>, version: string) {
+  await checkPointers(f, version, HISTORICAL_MAC);
+  const path = routes.asset(APP, "desktop", version, HISTORICAL_MAC);
+  for (const origin of [OLD, NEW]) {
+    expect(await (await f.call(path, undefined, origin)).text()).toBe(
+      `${version}-${HISTORICAL_MAC}`,
+    );
+    expect(await (await f.call(`${path}.sig`, undefined, origin)).text()).toBe(
+      `test-signature-${HISTORICAL_MAC}\r\n`,
+    );
   }
 }
 
@@ -483,6 +500,56 @@ describe("Inkpoint desktop publication gate", () => {
     await checkPointers(f, LEGACY);
   });
 
+  it.each([
+    ["Other.app.tar.gz", "darwin-aarch64"],
+    ["inkpoint.app.tar.gz", "darwin-aarch64"],
+    ["Inkpoint_x64.app.tar.gz", "darwin-aarch64"],
+    [HISTORICAL_MAC, "darwin-x86_64"],
+    [HISTORICAL_MAC, "darwin-aarch64-msi"],
+  ])("rejects %s as target for %s", async (file, target) => {
+    const f = setup();
+    await seedLegacy(f);
+    const publisher = (await mintToken(f.db, APP)).token;
+    const files = suite(CURRENT, file);
+    const manifest = JSON.parse(files.get("updater.json")!);
+    manifest.platforms[target] = manifest.platforms["darwin-aarch64"];
+    files.set("updater.json", JSON.stringify(manifest));
+    const release = await register(f, publisher, files);
+    const response = await f.call(routes.completeRelease(APP, release.id), request(publisher));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      code: "upload_incomplete",
+      error: `Inkpoint desktop stable: invalid target for ${target}`,
+    });
+    await checkPointers(f, LEGACY);
+  });
+
+  it("publishes the historical macOS bundle and sidecar for both ARM64 aliases", async () => {
+    const f = setup();
+    await seedLegacy(f);
+    const publisher = (await mintToken(f.db, APP)).token;
+    const release = await register(f, publisher, suite(CURRENT, HISTORICAL_MAC));
+    const response = await f.call(routes.completeRelease(APP, release.id), request(publisher));
+    expect(response.status).toBe(200);
+    await checkHistoricalMac(f, CURRENT);
+  });
+
+  it("rejects the historical macOS bundle when its detached signature is missing", async () => {
+    const f = setup();
+    await seedLegacy(f);
+    const publisher = (await mintToken(f.db, APP)).token;
+    const files = suite(CURRENT, HISTORICAL_MAC);
+    files.delete(`${HISTORICAL_MAC}.sig`);
+    const release = await register(f, publisher, files);
+    const response = await f.call(routes.completeRelease(APP, release.id), request(publisher));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      code: "upload_incomplete",
+      error: `Inkpoint desktop stable: missing or oversized ${HISTORICAL_MAC}.sig`,
+    });
+    await checkPointers(f, LEGACY);
+  });
+
   it("takes over both domains on concurrent completion and leaves Inkpoint beta isolated", async () => {
     const f = setup();
     await seedLegacy(f);
@@ -551,7 +618,7 @@ describe("approved legacy rollback", () => {
   it("uses a digest-bound approved snapshot and never resurrects a withdrawal", async () => {
     const f = setup();
     await seedLegacy(f);
-    const files = suite(LEGACY);
+    const files = suite(LEGACY, HISTORICAL_MAC);
     const publisher = (await mintToken(f.db, APP)).token;
     const yanker = (await mintToken(f.db, APP, { scopes: "yank" })).token;
     const release = await register(f, publisher, suite());
@@ -569,9 +636,9 @@ describe("approved legacy rollback", () => {
     expect((await f.call(BASELINES, request(publisher, approval))).status).toBe(401);
     for (const [fileName, body] of files)
       await f.bucket.put(legacyBaselineImportKey(LEGACY, fileName), body);
-    await f.bucket.put(legacyBaselineImportKey(LEGACY, DMG), "bad digest");
+    await f.bucket.put(legacyBaselineImportKey(LEGACY, HISTORICAL_MAC), "bad digest");
     expect((await f.call(BASELINES, request(ADMIN, approval))).status).toBe(400);
-    await f.bucket.put(legacyBaselineImportKey(LEGACY, DMG), files.get(DMG)!);
+    await f.bucket.put(legacyBaselineImportKey(LEGACY, HISTORICAL_MAC), files.get(HISTORICAL_MAC)!);
     const attempts = await Promise.all([
       f.call(BASELINES, request(ADMIN, approval)),
       f.call(BASELINES, request(ADMIN, approval)),
@@ -596,7 +663,7 @@ describe("approved legacy rollback", () => {
       (await f.call(routes.yankRelease(APP, release.id), request(yanker, undefined, "DELETE")))
         .status,
     ).toBe(200);
-    await checkPointers(f, LEGACY);
+    await checkHistoricalMac(f, LEGACY);
     expect((await f.call(routes.asset(APP, "desktop", CURRENT, DMG))).status).toBe(404);
     const pinned = baseline.assets.find((asset) => asset.fileName === DMG)!;
     await f.bucket.put(pinned.objectKey, files.get(DMG)!);
@@ -620,5 +687,29 @@ describe("approved legacy rollback", () => {
     ).toBe(200);
     expect((await f.call(BASELINES, request(ADMIN, approval))).status).toBe(409);
     expect((await f.call(`/${APP}/desktop/macos/latest`)).status).toBe(404);
+  });
+
+  it("rejects an approved baseline whose macOS aliases refer to different ARM64 bundles", async () => {
+    const f = setup();
+    await seedLegacy(f);
+    const files = suite(LEGACY, HISTORICAL_MAC);
+    const explicit = suite(LEGACY);
+    files.set(MAC, explicit.get(MAC)!);
+    files.set(`${MAC}.sig`, explicit.get(`${MAC}.sig`)!);
+    const manifest = JSON.parse(files.get("updater.json")!);
+    manifest.platforms["darwin-aarch64-app"] = JSON.parse(explicit.get("updater.json")!).platforms[
+      "darwin-aarch64-app"
+    ];
+    files.set("updater.json", JSON.stringify(manifest));
+    for (const [fileName, body] of files)
+      await f.bucket.put(legacyBaselineImportKey(LEGACY, fileName), body);
+    const response = await f.call(BASELINES, request(ADMIN, releaseBody(LEGACY, files, true)));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      code: "upload_incomplete",
+      error:
+        "Inkpoint desktop stable: missing or inconsistent updater target darwin-aarch64 / darwin-aarch64-app",
+    });
+    await checkPointers(f, LEGACY);
   });
 });
